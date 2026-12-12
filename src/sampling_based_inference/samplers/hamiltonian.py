@@ -65,18 +65,23 @@ def hmc_step(
     step_size: float,
     num_integration_steps: int,
     rng_key: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+    *,
+    record_trajectories: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
     """Take one Hamiltonian Monte Carlo step with an identity mass matrix.
 
     Args:
         theta: Current position as a floating-point array.
         log_prob: Target log density returning a differentiable scalar.
         step_size: Time step for leapfrog integration.
-        num_integration_steps: Positive number of leapfrog steps per proposal.
+        num_integration_steps: Positive number of leapfrog steps per proposal (L)
         rng_key: Fresh JAX random key for this step.
+        record_trajectories: Whether to record the proposal's leapfrog positions.
 
     Returns:
-        The next position, acceptance flag, and acceptance probability.
+        The next position, acceptance flag, acceptance probability, and trajectory.
+        The trajectory includes the starting position and every leapfrog update,
+        even if the proposal is rejected. It is None when recording is disabled.
     """
     assert num_integration_steps > 0, (
         f"num_integration_steps must be positive, got {num_integration_steps}"
@@ -89,14 +94,32 @@ def hmc_step(
     # Carry the gradient from each leapfrog step into the next one.
     proposal = theta
     gradient = jax.grad(log_prob)(theta)
+
+    # Initialize trajectory poistions
+    trajectory_positions = [theta] if record_trajectories else None
+
+    # Do leapfrog approximation for integration steps
     for _ in range(num_integration_steps):
         proposal, momentum, gradient = leapfrog_step(
             proposal, momentum, gradient, log_prob, step_size
         )
+        if trajectory_positions is not None:
+            trajectory_positions.append(proposal)
 
+    # Get energy at end of leapfrog approximation
     proposed_energy = hamiltonian(proposal, momentum, log_prob)
     log_ratio = current_energy - proposed_energy
-    return metropolis_accept_reject(theta, proposal, log_ratio, acceptance_key)
+
+    # Accept or reject the proposal
+    next_theta, accepted, probability = metropolis_accept_reject(
+        theta, proposal, log_ratio, acceptance_key
+    )
+
+    # Record trajectory
+    trajectory = (
+        jnp.stack(trajectory_positions) if trajectory_positions is not None else None
+    )
+    return next_theta, accepted, probability, trajectory
 
 
 def run_hmc(
@@ -106,7 +129,9 @@ def run_hmc(
     num_steps: int,
     num_integration_steps: int,
     rng_key: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+    *,
+    record_trajectories: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
     """Run a Hamiltonian Monte Carlo chain from an initial position.
 
     Args:
@@ -114,13 +139,16 @@ def run_hmc(
         log_prob: Target log density returning a differentiable scalar.
         step_size: Time step for leapfrog integration.
         num_steps: Number of proposals to make.
-        num_integration_steps: Positive number of leapfrog steps per proposal.
+        num_integration_steps: Positive number of leapfrog steps per proposal. (L)
         rng_key: Fresh JAX random key for the chain.
+        record_trajectories: Whether to record the leapfrog positions of each proposal.
 
     Returns:
-        The positions, acceptance flags, and acceptance probabilities. The
-        positions include the starting position, and each diagnostics array
-        contains one value per proposal.
+        The positions, acceptance flags, acceptance probabilities, and trajectories.
+        The positions include the starting position, and each diagnostics array
+        contains one value per proposal. The trajectories have shape
+        (num_steps, num_integration_steps + 1, *initial_theta.shape) when recorded,
+        and are None when recording is disabled or num_steps is zero.
     """
     assert num_steps >= 0, f"num_steps must be non-negative, got {num_steps}"
 
@@ -128,18 +156,31 @@ def run_hmc(
     positions = [theta]
     acceptance_flags = []
     acceptance_probabilities = []
+    recorded_trajectories = []
 
+    # Each iteration = 1 sample
+    # Need num_integration_steps(L leapfrog steps) for one sample
     for _ in range(num_steps):
         rng_key, step_key = jax.random.split(rng_key)
-        theta, accepted, probability = hmc_step(
-            theta, log_prob, step_size, num_integration_steps, step_key
+        theta, accepted, probability, trajectory = hmc_step(
+            theta,
+            log_prob,
+            step_size,
+            num_integration_steps,
+            step_key,
+            record_trajectories=record_trajectories,
         )
         positions.append(theta)
         acceptance_flags.append(accepted)
         acceptance_probabilities.append(probability)
+        if trajectory is not None:
+            recorded_trajectories.append(trajectory)
+
+    trajectories = jnp.stack(recorded_trajectories) if recorded_trajectories else None
 
     return (
         jnp.stack(positions),
         jnp.asarray(acceptance_flags, dtype=jnp.bool_),
         jnp.asarray(acceptance_probabilities),
+        trajectories,
     )

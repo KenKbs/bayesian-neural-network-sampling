@@ -6,7 +6,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 
-from sampling_based_inference.samplers.hamiltonian import leapfrog_step, run_hmc
+from sampling_based_inference.samplers.hamiltonian import run_hmc
 from sampling_based_inference.samplers.langevin import (
     run_adjusted_langevin,
     run_unadjusted_langevin,
@@ -129,14 +129,14 @@ def run_hmc_demo(
     output_path: Path,
 ) -> None:
     """Run HMC and plot the chain with its first proposal's leapfrog trajectory."""
-    rng_key = jax.random.key(42)
-    positions, accepted, probabilities = run_hmc(
+    positions, accepted, probabilities, trajectories = run_hmc(
         initial_theta=initial_theta,
         log_prob=log_prob,
         step_size=step_size,
         num_steps=num_steps,
         num_integration_steps=num_integration_steps,
-        rng_key=rng_key,
+        rng_key=jax.random.key(42),
+        record_trajectories=True,
     )
     logger.info(f"HMC recorded {positions.shape[0]} positions including the start.")
     logger.info(f"HMC accepted {int(accepted.sum())} of {accepted.size} proposals.")
@@ -150,21 +150,8 @@ def run_hmc_demo(
     chain_positions = jax.device_get(positions[1:])
     ax.scatter(*chain_positions.T, color="#B94C20", s=10, label="HMC chain position")
 
-    if accepted.size:
-        # Replay the first momentum draw using the splits in run_hmc and hmc_step.
-        _, first_step_key = jax.random.split(rng_key)
-        momentum_key, _ = jax.random.split(first_step_key)
-        theta = initial_theta
-        momentum = jax.random.normal(momentum_key, shape=theta.shape, dtype=theta.dtype)
-        gradient = jax.grad(log_prob)(theta)
-        leapfrog_positions = [theta]
-        for _ in range(num_integration_steps):
-            theta, momentum, gradient = leapfrog_step(
-                theta, momentum, gradient, log_prob, step_size
-            )
-            leapfrog_positions.append(theta)
-
-        trajectory = jax.device_get(jnp.stack(leapfrog_positions))
+    if trajectories is not None:
+        trajectory = jax.device_get(trajectories[0])
         outcome = "accepted" if bool(accepted[0]) else "rejected"
         ax.plot(
             *trajectory.T,
