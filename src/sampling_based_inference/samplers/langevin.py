@@ -131,3 +131,45 @@ def run_unadjusted_langevin(
         positions.append(theta)
 
     return jnp.stack(positions)
+
+
+def run_adjusted_langevin(
+    initial_theta: jax.Array,
+    log_prob: Callable[[jax.Array], jax.Array],
+    step_size: float,
+    num_steps: int,
+    rng_key: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Run a Metropolis-adjusted Langevin chain from an initial position.
+
+    Args:
+        initial_theta: Starting position as a floating-point array.
+        log_prob: Target log density returning a differentiable scalar.
+        step_size: Positive Langevin time step.
+        num_steps: Number of proposals to make.
+        rng_key: Fresh JAX random key for the chain.
+
+    Returns:
+        The positions, acceptance flags, and acceptance probabilities. The
+        positions include the starting position, and each diagnostics array
+        contains one value per proposal.
+    """
+    assert num_steps >= 0, f"num_steps must be non-negative, got {num_steps}"
+
+    theta = initial_theta
+    positions = [theta]
+    acceptance_flags = []
+    acceptance_probabilities = []
+
+    for _ in range(num_steps):
+        rng_key, step_key = jax.random.split(rng_key)
+        theta, accepted, probability = mala_step(theta, log_prob, step_size, step_key)
+        positions.append(theta)
+        acceptance_flags.append(accepted)
+        acceptance_probabilities.append(probability)
+
+    return (
+        jnp.stack(positions),
+        jnp.asarray(acceptance_flags, dtype=jnp.bool_),
+        jnp.asarray(acceptance_probabilities),
+    )

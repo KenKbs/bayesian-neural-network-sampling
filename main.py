@@ -6,6 +6,10 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 
+from sampling_based_inference.samplers.langevin import (
+    run_adjusted_langevin,
+    run_unadjusted_langevin,
+)
 from sampling_based_inference.samplers.metropolis_hastings import run_mh
 from sampling_based_inference.targets.gaussian_mixture import gaussian_mixture_log_prob
 from sampling_based_inference.visualization import plot_sampler_path, save_figure
@@ -17,17 +21,21 @@ def run_mh_demo(
     log_prob: Callable[[jax.Array], jax.Array],
     initial_theta: jax.Array,
     *,
+    step_size: float,
+    num_steps: int,
     axis_limits: tuple[float, float],
     output_path: Path,
 ) -> None:
     """Run the random-walk Metropolis–Hastings demo and save its path figure.
 
     Log the number of recorded positions, how many proposals were accepted,
-    and the mean acceptance probability.
+    and the mean acceptance probability when proposals are made.
 
     Args:
         log_prob: Target log density returning a scalar at a 2D position.
         initial_theta: Starting position with two coordinates.
+        step_size: Standard deviation of the Gaussian proposal noise.
+        num_steps: Number of proposals to make.
         axis_limits: Lower and upper bounds to use on both plot axes.
         output_path: Destination for the figure, including its file extension.
     """
@@ -35,21 +43,76 @@ def run_mh_demo(
     positions, accepted, probabilities = run_mh(
         initial_theta=initial_theta,
         log_prob=log_prob,
-        step_size=0.5,
-        num_steps=100,
+        step_size=step_size,
+        num_steps=num_steps,
         rng_key=jax.random.key(42),
     )
 
     # logging
-    logger.info(f"Recorded {positions.shape[0]} positions including the starting point.")
+    logger.info(
+        f"Recorded {positions.shape[0]} positions including the starting point."
+    )
     logger.info(f"Accepted {int(accepted.sum())} of {accepted.size} proposals.")
-    logger.info(f"Mean acceptance probability: {float(probabilities.mean()):.1%}")
+    if probabilities.size:
+        logger.info(f"Mean acceptance probability: {float(probabilities.mean()):.1%}")
 
     # Plot MH
     figure = plot_sampler_path(log_prob, positions, xlim=axis_limits, ylim=axis_limits)
     figure.suptitle("Random-walk Metropolis–Hastings")
 
     # Save plot
+    save_figure(figure, output_path)
+    logger.info(f"Saved {output_path}")
+
+
+def run_ula_demo(
+    log_prob: Callable[[jax.Array], jax.Array],
+    initial_theta: jax.Array,
+    *,
+    step_size: float,
+    num_steps: int,
+    axis_limits: tuple[float, float],
+    output_path: Path,
+) -> None:
+    """Run unadjusted Langevin and save its path figure."""
+    positions = run_unadjusted_langevin(
+        initial_theta=initial_theta,
+        log_prob=log_prob,
+        step_size=step_size,
+        num_steps=num_steps,
+        rng_key=jax.random.key(42),
+    )
+    logger.info(f"ULA recorded {positions.shape[0]} positions including the start.")
+
+    figure = plot_sampler_path(log_prob, positions, xlim=axis_limits, ylim=axis_limits)
+    figure.suptitle("Unadjusted Langevin algorithm (ULA)")
+    save_figure(figure, output_path)
+    logger.info(f"Saved {output_path}")
+
+
+def run_mala_demo(
+    log_prob: Callable[[jax.Array], jax.Array],
+    initial_theta: jax.Array,
+    *,
+    step_size: float,
+    num_steps: int,
+    axis_limits: tuple[float, float],
+    output_path: Path,
+) -> None:
+    """Run Metropolis-adjusted Langevin and save its path figure."""
+    positions, accepted, probabilities = run_adjusted_langevin(
+        initial_theta=initial_theta,
+        log_prob=log_prob,
+        step_size=step_size,
+        num_steps=num_steps,
+        rng_key=jax.random.key(42),
+    )
+    logger.info(f"MALA recorded {positions.shape[0]} positions including the start.")
+    logger.info(f"MALA accepted {int(accepted.sum())} of {accepted.size} proposals.")
+    logger.info(f"Mean MALA acceptance probability: {float(probabilities.mean()):.1%}")
+
+    figure = plot_sampler_path(log_prob, positions, xlim=axis_limits, ylim=axis_limits)
+    figure.suptitle("Metropolis-adjusted Langevin algorithm (MALA)")
     save_figure(figure, output_path)
     logger.info(f"Saved {output_path}")
 
@@ -76,8 +139,29 @@ def main() -> None:
     run_mh_demo(
         log_prob,
         initial_theta,
+        step_size=0.5,
+        num_steps=100,
         axis_limits=axis_limits,
         output_path=output_dir / "mh_path.pdf",
+    )
+
+    langevin_step_size = 0.1
+    langevin_num_steps = 100
+    run_ula_demo(
+        log_prob,
+        initial_theta,
+        step_size=langevin_step_size,
+        num_steps=langevin_num_steps,
+        axis_limits=axis_limits,
+        output_path=output_dir / "ula_path.pdf",
+    )
+    run_mala_demo(
+        log_prob,
+        initial_theta,
+        step_size=langevin_step_size,
+        num_steps=langevin_num_steps,
+        axis_limits=axis_limits,
+        output_path=output_dir / "mala_path.pdf",
     )
 
 
