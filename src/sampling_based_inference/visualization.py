@@ -1,0 +1,80 @@
+from collections.abc import Callable
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import matplotlib.pyplot as plt
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
+
+
+def plot_sampler_path(
+    log_prob: Callable[[jax.Array], jax.Array],
+    positions: jax.Array,
+    *,
+    xlim: tuple[float, float],
+    ylim: tuple[float, float],
+) -> Figure:
+    """Plot a 2D sampler path over the target's log-density contours.
+
+    The first row of positions is the starting point. Pass the same axis
+    limits for each sampler to compare their paths against the same contours.
+    """
+    # setup plot and draw contours
+    figure, ax = plt.subplots(figsize=(6, 5.7), layout="constrained")
+    _draw_target_contours(ax, log_prob, xlim=xlim, ylim=ylim)
+
+    # Draw orange parameter path
+    positions = jax.device_get(positions)
+    ax.plot(positions[:, 0], positions[:, 1], color="#B94C20", linewidth=1.8)
+    # Mark the start
+    ax.scatter(
+        *positions[0], color="#253A54", edgecolor="white", zorder=3, label="Start"
+    )
+    # Set axis limits
+    ax.set(
+        xlim=xlim, ylim=ylim, aspect="equal", xlabel=r"$\theta_1$", ylabel=r"$\theta_2$"
+    )
+    ax.legend(loc="upper left", frameon=False)
+    return figure
+
+
+def save_figure(figure: Figure, path: Path) -> None:
+    """Save a figure, creating parent directories as needed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(path)
+
+
+def _draw_target_contours(
+    ax: Axes,
+    log_prob: Callable[[jax.Array], jax.Array],
+    *,
+    xlim: tuple[float, float],
+    ylim: tuple[float, float],
+) -> None:
+    """Draw the target's log-density contours on an existing Axes."""
+    # Define the resolution of x,y grid 200x200 = 40k locations
+    x = jnp.linspace(*xlim, 200)
+    y = jnp.linspace(*ylim, 200)
+    x_grid, y_grid = jnp.meshgrid(x, y)
+    grid_points = jnp.stack((x_grid.ravel(), y_grid.ravel()), axis=1)
+
+    # Evaluate log_density for each point on the grid
+    log_density = jax.vmap(log_prob)(grid_points).reshape(x_grid.shape)
+
+    # get contours at fixed log-density drops from the grid maximum.
+    relative_log_density = log_density - log_density.max()
+    x_grid, y_grid, relative_log_density = jax.device_get(
+        (x_grid, y_grid, relative_log_density)
+    )
+
+    # Draw contours
+    ax.contour(
+        x_grid,
+        y_grid,
+        relative_log_density,
+        levels=[-8.0, -4.5, -2.0, -0.5],
+        colors="#859CB6",
+        linewidths=1.2,
+        linestyles="solid",
+    )
