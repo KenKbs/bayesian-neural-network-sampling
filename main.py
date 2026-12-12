@@ -13,7 +13,11 @@ from sampling_based_inference.samplers.langevin import (
 )
 from sampling_based_inference.samplers.metropolis_hastings import run_mh
 from sampling_based_inference.targets.gaussian_mixture import gaussian_mixture_log_prob
-from sampling_based_inference.visualization import plot_sampler_path, save_figure
+from sampling_based_inference.visualization import (
+    plot_leapfrog_path,
+    plot_sampler_path,
+    save_figure,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +132,8 @@ def run_hmc_demo(
     axis_limits: tuple[float, float],
     output_path: Path,
 ) -> None:
-    """Run HMC and plot the chain with its first proposal's leapfrog trajectory."""
+    """Run HMC and plot the chain with one proposal's leapfrog trajectory."""
+    # Run HMC
     positions, accepted, probabilities, trajectories = run_hmc(
         initial_theta=initial_theta,
         log_prob=log_prob,
@@ -145,23 +150,24 @@ def run_hmc_demo(
             f"Mean HMC acceptance probability: {float(probabilities.mean()):.1%}"
         )
 
-    figure = plot_sampler_path(log_prob, positions, xlim=axis_limits, ylim=axis_limits)
-    ax = figure.axes[0]
-    chain_positions = jax.device_get(positions[1:])
-    ax.scatter(*chain_positions.T, color="#B94C20", s=10, label="HMC chain position")
+    # Plot sampler path
+    figure = plot_sampler_path(
+        log_prob,
+        positions,
+        xlim=axis_limits,
+        ylim=axis_limits,
+        position_label="HMC chain position",
+    )
 
+    # Plot one leapfrog trajectory
+    trajectory_index = 0  # Could change that later to visualize different trajectories!
     if trajectories is not None:
-        trajectory = jax.device_get(trajectories[0])
-        outcome = "accepted" if bool(accepted[0]) else "rejected"
-        ax.plot(
-            *trajectory.T,
-            color="#176D68",
-            marker="o",
-            markersize=3.5,
-            zorder=2.5,
-            label=f"First leapfrog trajectory ({outcome})",
+        outcome = "accepted" if bool(accepted[trajectory_index]) else "rejected"
+        plot_leapfrog_path(
+            figure.axes[0],
+            trajectories[trajectory_index],
+            label=f"Leapfrog trajectory {trajectory_index + 1} ({outcome})",
         )
-    ax.legend(loc="upper left", frameon=False)
     figure.suptitle("Hamiltonian Monte Carlo (HMC)")
     save_figure(figure, output_path)
     logger.info(f"Saved {output_path}")
