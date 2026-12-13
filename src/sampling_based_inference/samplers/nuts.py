@@ -1,3 +1,4 @@
+from collections import deque  # Like a list, where you can append left/right
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -58,6 +59,7 @@ def build_tree(
     log_slice: jax.Array,
     *,
     max_delta_energy: float = 1000.0,
+    trajectory: deque[jax.Array] | None = None,
 ) -> Subtree:
     """Extend the trajectory by up to 2**depth leapfrog steps.
 
@@ -70,6 +72,7 @@ def build_tree(
             Up to 2**depth leapfrog steps are taken, e.g. 8 at depth 3.
         log_slice: Log of the slice threshold for candidate eligibility.
         max_delta_energy: Energy slack beyond the slice cutoff before stopping.
+        trajectory: Optional record to extend with every visited position.
 
     Returns:
         A subtree with endpoints ordered by integration time, all slice-eligible
@@ -107,6 +110,12 @@ def build_tree(
     # Baseline case: perform one Leapfrog step
     if depth == 0:
         next_state = leapfrog_step(state, log_prob, direction * step_size)
+        # Optionally log the whole trajectory for plotting
+        if trajectory is not None:
+            if direction == -1:
+                trajectory.appendleft(next_state.theta)
+            else:
+                trajectory.append(next_state.theta)
         log_joint = -hamiltonian(next_state.theta, next_state.momentum, log_prob)
         finite = jnp.isfinite(log_joint)
         is_valid = bool(finite & (log_slice <= log_joint))
@@ -129,6 +138,7 @@ def build_tree(
         depth - 1,
         log_slice,
         max_delta_energy=max_delta_energy,
+        trajectory=trajectory,
     )
 
     # Stop early if the first half encountered a U-turn
@@ -147,6 +157,7 @@ def build_tree(
         depth - 1,
         log_slice,
         max_delta_energy=max_delta_energy,
+        trajectory=trajectory,
     )
     # Merge both halves, keeping endpoints ordered by
     # integration time, regardless of construction direction.
@@ -171,6 +182,7 @@ def nuts_step(
     rng_key: jax.Array,
     *,
     max_delta_energy: float = 1000.0,
+    trajectory: deque[jax.Array] | None = None,
 ) -> jax.Array:
     """Take one naive NUTS step using Hoffman and Gelman's Algorithm 2.
 
@@ -181,6 +193,8 @@ def nuts_step(
         max_tree_depth: Maximum number of trajectory doublings.
         rng_key: Fresh JAX random key for this step.
         max_delta_energy: Energy slack beyond the slice cutoff before stopping.
+        trajectory: Optional empty deque to record the full leapfrog path in
+            integration-time order, including the starting position.
 
     Returns:
         A position drawn uniformly from the eligible candidates, which include
@@ -205,6 +219,8 @@ def nuts_step(
     state = IntegratorState(theta, momentum, jax.grad(log_prob)(theta))
     left = right = state
     candidates = [theta]
+    if trajectory is not None:
+        trajectory.append(theta)
 
     # max_tree_depth = outer stopping criterion, if no u-turn ever get's detected
     for depth in range(max_tree_depth):
@@ -227,6 +243,7 @@ def nuts_step(
             depth,
             log_slice,
             max_delta_energy=max_delta_energy,
+            trajectory=trajectory,
         )
 
         # Discard subtree if internally invalid (u-turn during expansion)
@@ -243,5 +260,46 @@ def nuts_step(
             break
 
     # Randomely select a candidate from the set of candidates
+    # This is naive implementation, improved by BLACKJax etc.
     candidate_index = int(jax.random.choice(candidate_key, len(candidates)))
     return candidates[candidate_index]
+
+
+def run_nuts(
+    initial_theta: jax.Array,
+    log_prob: Callable[[jax.Array], jax.Array],
+    step_size: float,
+    num_steps: int,
+    max_tree_depth: int,
+    rng_key: jax.Array,
+    *,
+    max_delta_energy: float = 1000.0,
+    record_trajectories: bool = False,
+) -> tuple[jax.Array, list[jax.Array] | None]:
+    """Run a NUTS chain and optionally record its leapfrog trajectories.
+
+    The chain includes the starting position. Recorded trajectories are returned
+    as a list because different transitions can take different numbers of steps.
+    """
+    assert num_steps >= 0, f"num_steps must be non-negative, got {num_steps}"
+
+    theta = initial_theta
+    positions = [theta]
+    trajectories = []
+    for _ in range(num_steps):
+        rng_key, step_key = jax.random.split(rng_key)
+        trajectory = deque() if record_trajectories else None
+        theta = nuts_step(
+            theta,
+            log_prob,
+            step_size,
+            max_tree_depth,
+            step_key,
+            max_delta_energy=max_delta_energy,
+            trajectory=trajectory,
+        )
+        positions.append(theta)
+        if trajectory is not None:
+            trajectories.append(jnp.stack(tuple(trajectory)))
+
+    return jnp.stack(positions), trajectories or None

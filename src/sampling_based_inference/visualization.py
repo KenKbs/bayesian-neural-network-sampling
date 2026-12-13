@@ -47,9 +47,13 @@ def plot_sampler_path(
 
 
 def plot_leapfrog_path(
-    ax: Axes, trajectory: jax.Array, *, label: str | None = None
+    ax: Axes,
+    trajectory: jax.Array,
+    *,
+    label: str | None = None,
+    selected_position: jax.Array | None = None,
 ) -> None:
-    """Overlay one ordered sequence of 2D leapfrog positions on existing axes."""
+    """Overlay a 2D leapfrog trajectory and optionally mark its selected position."""
     trajectory = jax.device_get(trajectory)
     ax.plot(
         *trajectory.T,
@@ -59,7 +63,17 @@ def plot_leapfrog_path(
         zorder=2.5,
         label=label,
     )
-    if label is not None:
+    if selected_position is not None:
+        ax.scatter(
+            *jax.device_get(selected_position),
+            s=55,
+            facecolors="none",
+            edgecolors="#B94C20",
+            linewidths=1.5,
+            zorder=4,
+            label="Selected position",
+        )
+    if label is not None or selected_position is not None:
         ax.legend(loc="upper left", frameon=False)
 
 
