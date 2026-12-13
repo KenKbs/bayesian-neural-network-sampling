@@ -4,7 +4,8 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from .integrators import IntegratorState
+from .hamiltonian import hamiltonian
+from .integrators import IntegratorState, leapfrog_step
 
 
 def is_u_turn(
@@ -34,26 +35,215 @@ def is_u_turn(
 
 
 class Subtree(NamedTuple):
-    """Endpoints, candidate, and continuation status of a NUTS subtree."""
+    """Endpoints, slice-eligible positions, and continuation status of a subtree."""
 
     left: IntegratorState
     right: IntegratorState
-    candidate_theta: jax.Array | None
-    num_valid: int
+    candidates: list[jax.Array]
     can_continue: bool
 
 
 def build_tree(
-    start: IntegratorState,
+    state: IntegratorState,
     log_prob: Callable[[jax.Array], jax.Array],
     step_size: float,
     direction: int,
     depth: int,
     log_slice: jax.Array,
+    *,
+    max_delta_energy: float = 1000.0,
 ) -> Subtree:
-    """Build a NUTS subtree from a starting integrator state."""
-    pass
+    """Extend the trajectory by up to 2**depth leapfrog steps.
+
+    Args:
+        state: Integrator state at the endpoint to extend.
+        log_prob: Target log density returning a differentiable scalar.
+        step_size: Positive leapfrog step size.
+        direction: Integration direction, -1 for backward or 1 for forward.
+        depth: Number of recursive splits above a single leapfrog step.
+            Up to 2**depth leapfrog steps are taken, e.g. 8 at depth 3.
+        log_slice: Log of the slice threshold for candidate eligibility.
+        max_delta_energy: Energy slack beyond the slice cutoff before stopping.
+
+    Returns:
+        A subtree with endpoints ordered by integration time, all slice-eligible
+        positions visited, and whether the trajectory can grow.
+
+    Notes:
+        Each subtree is constructed recursively by building two halves.
+        Both halves are integrated in the same direction, and the second
+        half starts where the first half ends.
+
+        Important distinction:
+            - first_half / second_half: describe the order of construction.
+            - left / right: describe the order along the trajectory.
+
+        Forward integration (+1):
+            start -> [first half] -> [second half]
+                      left                       right
+
+        Backward integration (-1):
+            [second half] <- [first half] <- start
+             left                      right
+
+        Left and right refer to integration time, not spatial coordinates.
+
+        Each subtree has its own endpoints (like a mini-snake), allowing
+        us to check for internal U-turns before merging it with the
+        global trajectory.
+    """
+    assert depth >= 0, f"depth must be non-negative, got {depth}"
+    assert direction in (-1, 1), (
+        f"direction must be -1 (backward) or 1 (forward), got {direction}"
+    )
+
+    # Baseline case: perform one Leapfrog step
+    if depth == 0:
+        next_state = leapfrog_step(state, log_prob, direction * step_size)
+        log_joint = -hamiltonian(next_state.theta, next_state.momentum, log_prob)
+        finite = jnp.isfinite(log_joint)
+        is_valid = bool(finite & (log_slice <= log_joint))
+        candidates = [next_state.theta] if is_valid else []
+        can_continue = bool(finite & (log_joint > log_slice - max_delta_energy))
+        return Subtree(
+            left=next_state,
+            right=next_state,
+            candidates=candidates,
+            can_continue=can_continue,
+        )
+
+    # Here we have the case depth >= 1 --> so we do recursive splitting
+    # we build a first half and a second half of the tree!
+    first_half = build_tree(
+        state,
+        log_prob,
+        step_size,
+        direction,
+        depth - 1,
+        log_slice,
+        max_delta_energy=max_delta_energy,
+    )
+
+    # Stop early if the first half encountered a U-turn
+    if not first_half.can_continue:
+        return first_half
+
+    # Continue the second half from the endpoint reached after building the first half
+    if direction == -1:
+        next_state = first_half.left
+    else:
+        next_state = first_half.right
+
+    # Build second half of the tree
+    second_half = build_tree(
+        next_state,
+        log_prob,
+        step_size,
+        direction,
+        depth - 1,
+        log_slice,
+        max_delta_energy=max_delta_energy,
+    )
+    # Merge both halves, keeping endpoints ordered by
+    # integration time, regardless of construction direction.
+    if direction == -1:
+        left, right = second_half.left, first_half.right
+    else:
+        left, right = first_half.left, second_half.right
+
+    # Combine all sclice-eligible candidates from both halves
+    candidates = first_half.candidates + second_half.candidates
+
+    # Check whether the second half encounterd a U-turn
+    # and check whether the combined tree has a U-turn at its endpoints!
+    can_continue = second_half.can_continue and not bool(
+        is_u_turn(left.theta, right.theta, left.momentum, right.momentum)
+    )
+    return Subtree(left, right, candidates, can_continue)
 
 
-def nuts_step():
-    pass
+def nuts_step(
+    theta: jax.Array,
+    log_prob: Callable[[jax.Array], jax.Array],
+    step_size: float,
+    max_tree_depth: int,
+    rng_key: jax.Array,
+    *,
+    max_delta_energy: float = 1000.0,
+) -> jax.Array:
+    """Take one naive NUTS step using Hoffman and Gelman's Algorithm 2.
+
+    Args:
+        theta: Current position as a floating-point array.
+        log_prob: Target log density returning a differentiable scalar.
+        step_size: Positive leapfrog step size.
+        max_tree_depth: Maximum number of trajectory doublings.
+        rng_key: Fresh JAX random key for this step.
+        max_delta_energy: Energy slack beyond the slice cutoff before stopping.
+
+    Returns:
+        A position drawn uniformly from the eligible candidates, which include
+        the starting position.
+    """
+    assert step_size > 0, f"step_size must be positive, got {step_size}"
+    assert max_tree_depth >= 0, (
+        f"max_tree_depth must be non-negative, got {max_tree_depth}"
+    )
+
+    # Set RNG, sample momentum
+    momentum_key, slice_key, direction_key, candidate_key = jax.random.split(rng_key, 4)
+    momentum = jax.random.normal(momentum_key, shape=theta.shape, dtype=theta.dtype)
+
+    # sample slice
+    # A uniform slice draw becomes an exponential offset in log space.
+    log_slice = -hamiltonian(theta, momentum, log_prob) - jax.random.exponential(
+        slice_key, dtype=theta.dtype
+    )
+
+    # initialize state, potential candidates
+    state = IntegratorState(theta, momentum, jax.grad(log_prob)(theta))
+    left = right = state
+    candidates = [theta]
+
+    # max_tree_depth = outer stopping criterion, if no u-turn ever get's detected
+    for depth in range(max_tree_depth):
+        direction_key, expansion_key = jax.random.split(direction_key)
+
+        # Flip a coin to determine direction (expand left or right?)
+        if bool(jax.random.bernoulli(expansion_key)):
+            direction = -1
+            endpoint = left
+        else:
+            direction = 1
+            endpoint = right
+
+        # build/do 2**depth leapfrog steps
+        subtree = build_tree(
+            endpoint,
+            log_prob,
+            step_size,
+            direction,
+            depth,
+            log_slice,
+            max_delta_energy=max_delta_energy,
+        )
+
+        # Discard subtree if internally invalid (u-turn during expansion)
+        # A stopping condition inside the new subtree excludes all its candidates.
+        if not subtree.can_continue:
+            break
+
+        # Combine the new subtree with the existing one
+        candidates.extend(subtree.candidates)
+        if direction == -1:
+            left = subtree.left
+        else:
+            right = subtree.right
+
+        # Stop if global U-turn
+        if bool(is_u_turn(left.theta, right.theta, left.momentum, right.momentum)):
+            break
+
+    # Randomely select a candidate from the set of candidates
+    candidate_index = int(jax.random.choice(candidate_key, len(candidates)))
+    return candidates[candidate_index]
