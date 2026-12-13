@@ -14,13 +14,14 @@ def plot_sampler_path(
     *,
     xlim: tuple[float, float],
     ylim: tuple[float, float],
-    position_label: str | None = None,
+    position_label: str | None = "Chain position",
 ) -> Figure:
     """Plot a 2D sampler path over the target's log-density contours.
 
     The first row of positions is the starting point. Pass the same axis
     limits for each sampler to compare their paths against the same contours.
-    Set position_label to mark and label the positions after the start.
+    Positions after the start are marked and labeled with position_label.
+    Pass None to hide those markers.
     """
     # setup plot and draw contours
     figure, ax = plt.subplots(figsize=(6, 5.7), layout="constrained")
@@ -28,13 +29,15 @@ def plot_sampler_path(
 
     # Draw orange parameter path
     positions = jax.device_get(positions)
-    ax.plot(positions[:, 0], positions[:, 1], color="#B94C20", linewidth=1.8)
+    ax.plot(positions[:, 0], positions[:, 1], color="#B94C20", linewidth=1.5, alpha=0.7)
     # Mark the start
     ax.scatter(
         *positions[0], color="#253A54", edgecolor="white", zorder=3, label="Start"
     )
     if position_label is not None:
-        ax.scatter(*positions[1:].T, color="#B94C20", s=10, label=position_label)
+        ax.scatter(
+            *positions[1:].T, color="#B94C20", s=10, alpha=1.0, label=position_label
+        )
     # Set axis limits
     ax.set(
         xlim=xlim, ylim=ylim, aspect="equal", xlabel=r"$\theta_1$", ylabel=r"$\theta_2$"
