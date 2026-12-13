@@ -12,6 +12,7 @@ from sampling_based_inference.samplers.langevin import (
     run_unadjusted_langevin,
 )
 from sampling_based_inference.samplers.metropolis_hastings import run_mh
+from sampling_based_inference.samplers.nuts import run_nuts
 from sampling_based_inference.targets.gaussian_mixture import gaussian_mixture_log_prob
 from sampling_based_inference.visualization import (
     plot_leapfrog_path,
@@ -173,6 +174,53 @@ def run_hmc_demo(
     logger.info(f"Saved {output_path}")
 
 
+def run_nuts_demo(
+    log_prob: Callable[[jax.Array], jax.Array],
+    initial_theta: jax.Array,
+    *,
+    step_size: float,
+    num_steps: int,
+    max_tree_depth: int,
+    axis_limits: tuple[float, float],
+    output_path: Path,
+) -> None:
+    """Run NUTS and show one leapfrog trajectory with its selected position."""
+    positions, trajectories = run_nuts(
+        initial_theta=initial_theta,
+        log_prob=log_prob,
+        step_size=step_size,
+        num_steps=num_steps,
+        max_tree_depth=max_tree_depth,
+        rng_key=jax.random.key(42),
+        record_trajectories=True,
+    )
+    logger.info(f"NUTS recorded {positions.shape[0]} positions including the start.")
+
+    figure = plot_sampler_path(
+        log_prob,
+        positions,
+        xlim=axis_limits,
+        ylim=axis_limits,
+        position_label="NUTS chain position",
+    )
+    trajectory_index = 0
+    if trajectories is not None:
+        leapfrog_counts = [trajectory.shape[0] - 1 for trajectory in trajectories]
+        logger.info(
+            f"NUTS took {min(leapfrog_counts)}–{max(leapfrog_counts)} leapfrog steps "
+            "per transition."
+        )
+        plot_leapfrog_path(
+            figure.axes[0],
+            trajectories[trajectory_index],
+            label=f"Leapfrog trajectory {trajectory_index + 1}",
+            selected_position=positions[trajectory_index + 1],
+        )
+    figure.suptitle("No-U-Turn Sampler (NUTS)")
+    save_figure(figure, output_path)
+    logger.info(f"Saved {output_path}")
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
@@ -227,6 +275,15 @@ def main() -> None:
         num_integration_steps=8,
         axis_limits=axis_limits,
         output_path=output_dir / "hmc_path.pdf",
+    )
+    run_nuts_demo(
+        log_prob,
+        initial_theta,
+        step_size=0.1,
+        num_steps=100,
+        max_tree_depth=6,
+        axis_limits=axis_limits,
+        output_path=output_dir / "nuts_path.pdf",
     )
 
 
