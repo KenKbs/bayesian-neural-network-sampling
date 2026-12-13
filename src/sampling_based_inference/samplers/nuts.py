@@ -8,29 +8,22 @@ from .hamiltonian import hamiltonian
 from .integrators import IntegratorState, leapfrog_step
 
 
-def is_u_turn(
-    theta_left: jax.Array,
-    theta_right: jax.Array,
-    momentum_left: jax.Array,
-    momentum_right: jax.Array,
-) -> jax.Array:
+def is_u_turn(left: IntegratorState, right: IntegratorState) -> jax.Array:
     """Check whether a trajectory makes a U-turn with an identity mass matrix.
 
     A U-turn occurs when either endpoint momentum has a negative dot product
     with the displacement from the left endpoint to the right endpoint.
 
     Args:
-        theta_left: Position vector at the earlier integration time.
-        theta_right: Position vector at the later integration time.
-        momentum_left: Momentum vector at the left endpoint.
-        momentum_right: Momentum vector at the right endpoint.
+        left: Integrator state at the earlier integration time.
+        right: Integrator state at the later integration time.
 
     Returns:
         A scalar JAX boolean indicating whether either endpoint turns back.
     """
-    displacement = theta_right - theta_left
-    left_turns_back = jnp.dot(displacement, momentum_left) < 0
-    right_turns_back = jnp.dot(displacement, momentum_right) < 0
+    displacement = right.theta - left.theta
+    left_turns_back = jnp.dot(displacement, left.momentum) < 0
+    right_turns_back = jnp.dot(displacement, right.momentum) < 0
     return left_turns_back | right_turns_back
 
 
@@ -41,6 +34,19 @@ class Subtree(NamedTuple):
     right: IntegratorState
     candidates: list[jax.Array]
     can_continue: bool
+
+
+def _extend_endpoints(
+    left: IntegratorState,
+    right: IntegratorState,
+    extension: Subtree,
+    direction: int,
+) -> tuple[IntegratorState, IntegratorState]:
+    """Extend one endpoint and return both endpoints in integration-time order.
+    See also notes of build_tree function."""
+    if direction == -1:
+        return extension.left, right
+    return left, extension.right
 
 
 def build_tree(
@@ -92,6 +98,7 @@ def build_tree(
         us to check for internal U-turns before merging it with the
         global trajectory.
     """
+    # Sanity checks
     assert depth >= 0, f"depth must be non-negative, got {depth}"
     assert direction in (-1, 1), (
         f"direction must be -1 (backward) or 1 (forward), got {direction}"
@@ -129,10 +136,7 @@ def build_tree(
         return first_half
 
     # Continue the second half from the endpoint reached after building the first half
-    if direction == -1:
-        next_state = first_half.left
-    else:
-        next_state = first_half.right
+    next_state = first_half.left if direction == -1 else first_half.right
 
     # Build second half of the tree
     second_half = build_tree(
@@ -146,19 +150,16 @@ def build_tree(
     )
     # Merge both halves, keeping endpoints ordered by
     # integration time, regardless of construction direction.
-    if direction == -1:
-        left, right = second_half.left, first_half.right
-    else:
-        left, right = first_half.left, second_half.right
+    left, right = _extend_endpoints(
+        first_half.left, first_half.right, second_half, direction
+    )
 
     # Combine all sclice-eligible candidates from both halves
     candidates = first_half.candidates + second_half.candidates
 
     # Check whether the second half encounterd a U-turn
     # and check whether the combined tree has a U-turn at its endpoints!
-    can_continue = second_half.can_continue and not bool(
-        is_u_turn(left.theta, right.theta, left.momentum, right.momentum)
-    )
+    can_continue = second_half.can_continue and not bool(is_u_turn(left, right))
     return Subtree(left, right, candidates, can_continue)
 
 
@@ -235,13 +236,10 @@ def nuts_step(
 
         # Combine the new subtree with the existing one
         candidates.extend(subtree.candidates)
-        if direction == -1:
-            left = subtree.left
-        else:
-            right = subtree.right
+        left, right = _extend_endpoints(left, right, subtree, direction)
 
         # Stop if global U-turn
-        if bool(is_u_turn(left.theta, right.theta, left.momentum, right.momentum)):
+        if bool(is_u_turn(left, right)):
             break
 
     # Randomely select a candidate from the set of candidates
