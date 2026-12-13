@@ -3,6 +3,7 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 
+from .integrators import IntegratorState, leapfrog_step
 from .metropolis_hastings import metropolis_accept_reject
 
 
@@ -24,39 +25,6 @@ def hamiltonian(
     potential_energy = -log_prob(theta)
     kinetic_energy = 0.5 * jnp.sum(momentum**2)
     return potential_energy + kinetic_energy
-
-
-def leapfrog_step(
-    theta: jax.Array,
-    momentum: jax.Array,
-    gradient: jax.Array,
-    log_prob: Callable[[jax.Array], jax.Array],
-    step_size: float,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Take one deterministic leapfrog step for an identity mass matrix.
-    pass in gradient at current position, so we have a more efficient implementation
-    and don't evaluate the same gradient twice for consecutive leapfrog steps.
-
-    Args:
-        theta: Current position as a floating-point array.
-        momentum: Current momentum with the same shape as theta.
-        gradient: Gradient of the target log density at the current position.
-        log_prob: Target log density returning a differentiable scalar.
-        step_size: Signed integration step size.
-
-    Returns:
-        The updated position, momentum, and gradient at the updated position.
-        Pass this gradient to the next leapfrog step to reuse it.
-    """
-    # Take a half step in momentum using the gradient at the current position.
-    momentum = momentum + 0.5 * step_size * gradient
-    # Take a full step in position using the half-step momentum.
-    theta = theta + step_size * momentum
-    # Evaluate the gradient at the new position.
-    gradient = jax.grad(log_prob)(theta)
-    # Finish the momentum step using the gradient at the new position.
-    momentum = momentum + 0.5 * step_size * gradient
-    return theta, momentum, gradient
 
 
 def hmc_step(
@@ -87,32 +55,32 @@ def hmc_step(
         f"num_integration_steps must be positive, got {num_integration_steps}"
     )
 
+    # Set RNG
     momentum_key, acceptance_key = jax.random.split(rng_key)
+
+    # Sample momentum get current energy
     momentum = jax.random.normal(momentum_key, shape=theta.shape, dtype=theta.dtype)
     current_energy = hamiltonian(theta, momentum, log_prob)
 
-    # Carry the gradient from each leapfrog step into the next one.
-    proposal = theta
-    gradient = jax.grad(log_prob)(theta)
+    # Initialize theta, momentum, gradient
+    state = IntegratorState(theta, momentum, jax.grad(log_prob)(theta))
 
-    # Initialize trajectory poistions
+    # Initialize leapfrog trajectory positions
     trajectory_positions = [theta] if record_trajectories else None
 
-    # Do leapfrog approximation for integration steps
+    # Do leapfrog approximation for num_integration_steps
     for _ in range(num_integration_steps):
-        proposal, momentum, gradient = leapfrog_step(
-            proposal, momentum, gradient, log_prob, step_size
-        )
+        state = leapfrog_step(state, log_prob, step_size)
         if trajectory_positions is not None:
-            trajectory_positions.append(proposal)
+            trajectory_positions.append(state.theta)
 
     # Get energy at end of leapfrog approximation
-    proposed_energy = hamiltonian(proposal, momentum, log_prob)
+    proposed_energy = hamiltonian(state.theta, state.momentum, log_prob)
     log_ratio = current_energy - proposed_energy
 
     # Accept or reject the proposal
     next_theta, accepted, probability = metropolis_accept_reject(
-        theta, proposal, log_ratio, acceptance_key
+        theta, state.theta, log_ratio, acceptance_key
     )
 
     # Record trajectory
@@ -152,6 +120,7 @@ def run_hmc(
     """
     assert num_steps >= 0, f"num_steps must be non-negative, got {num_steps}"
 
+    # Initialization
     theta = initial_theta
     positions = [theta]
     acceptance_flags = []
@@ -169,7 +138,10 @@ def run_hmc(
             num_integration_steps,
             step_key,
             record_trajectories=record_trajectories,
-        )
+        )  # End of one whole leapfrog approximation (Took L steps)
+        # Here we generated one new sample!
+
+        # Bookkeeping: Append Theta, accepted, trajectories
         positions.append(theta)
         acceptance_flags.append(accepted)
         acceptance_probabilities.append(probability)
