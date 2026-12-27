@@ -13,6 +13,7 @@ from sampling_based_inference.samplers.langevin import (
 )
 from sampling_based_inference.samplers.metropolis_hastings import run_mh
 from sampling_based_inference.samplers.nuts import run_nuts
+from sampling_based_inference.targets.banana import banana_log_prob
 from sampling_based_inference.targets.gaussian_mixture import gaussian_mixture_log_prob
 from sampling_based_inference.visualization import (
     plot_leapfrog_path,
@@ -247,6 +248,14 @@ def main() -> None:
         num_steps=100,
         axis_limits=axis_limits,
         output_path=output_dir / "mh_path.pdf",
+    )
+    run_mh_demo(
+        banana_log_prob,
+        jnp.array([0.0, 1.2]),
+        step_size=1.0,
+        num_steps=100,
+        axis_limits=(-6.0, 6.0),
+        output_path=output_dir / "mh_banana_path.pdf",
     )
 
     langevin_step_size = 0.1
