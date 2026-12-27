@@ -238,6 +238,9 @@ def main() -> None:
     # Bind the mixture parameters so the sampler can call log_prob(theta).
     log_prob = partial(gaussian_mixture_log_prob, means=means, covariance=covariance)
 
+    banana_initial_theta = jnp.array([0.0, 1.2])
+    banana_axis_limits = (-6.0, 6.0)
+
     # Get output path
     output_dir = Path(__file__).resolve().parent / "outputs"
 
@@ -251,10 +254,10 @@ def main() -> None:
     )
     run_mh_demo(
         banana_log_prob,
-        jnp.array([0.0, 1.2]),
+        banana_initial_theta,
         step_size=1.0,
         num_steps=100,
-        axis_limits=(-6.0, 6.0),
+        axis_limits=banana_axis_limits,
         output_path=output_dir / "mh_banana_path.pdf",
     )
 
@@ -268,6 +271,14 @@ def main() -> None:
         axis_limits=axis_limits,
         output_path=output_dir / "ula_path.pdf",
     )
+    run_ula_demo(
+        banana_log_prob,
+        banana_initial_theta,
+        step_size=langevin_step_size,
+        num_steps=langevin_num_steps,
+        axis_limits=banana_axis_limits,
+        output_path=output_dir / "ula_banana_path.pdf",
+    )
     run_mala_demo(
         log_prob,
         initial_theta,
@@ -275,6 +286,14 @@ def main() -> None:
         num_steps=langevin_num_steps,
         axis_limits=axis_limits,
         output_path=output_dir / "mala_path.pdf",
+    )
+    run_mala_demo(
+        banana_log_prob,
+        banana_initial_theta,
+        step_size=langevin_step_size,
+        num_steps=langevin_num_steps,
+        axis_limits=banana_axis_limits,
+        output_path=output_dir / "mala_banana_path.pdf",
     )
     run_hmc_demo(
         log_prob,
@@ -285,6 +304,15 @@ def main() -> None:
         axis_limits=axis_limits,
         output_path=output_dir / "hmc_path.pdf",
     )
+    run_hmc_demo(
+        banana_log_prob,
+        banana_initial_theta,
+        step_size=0.1,
+        num_steps=100,
+        num_integration_steps=8,
+        axis_limits=banana_axis_limits,
+        output_path=output_dir / "hmc_banana_path.pdf",
+    )
     run_nuts_demo(
         log_prob,
         initial_theta,
@@ -293,6 +321,15 @@ def main() -> None:
         max_tree_depth=6,
         axis_limits=axis_limits,
         output_path=output_dir / "nuts_path.pdf",
+    )
+    run_nuts_demo(
+        banana_log_prob,
+        banana_initial_theta,
+        step_size=0.1,
+        num_steps=100,
+        max_tree_depth=6,
+        axis_limits=(-7.0, 6.0),
+        output_path=output_dir / "nuts_banana_path.pdf",
     )
 
 
