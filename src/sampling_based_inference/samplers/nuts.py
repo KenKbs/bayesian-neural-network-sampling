@@ -209,11 +209,16 @@ def nuts_step(
     momentum_key, slice_key, direction_key, candidate_key = jax.random.split(rng_key, 4)
     momentum = jax.random.normal(momentum_key, shape=theta.shape, dtype=theta.dtype)
 
-    # sample slice
-    # A uniform slice draw becomes an exponential offset in log space.
-    log_slice = -hamiltonian(theta, momentum, log_prob) - jax.random.exponential(
-        slice_key, dtype=theta.dtype
+    # sample slice v ~ Uniform(0,1) log_slice in then our slice variable in log-space
+    v = jax.random.uniform(
+        slice_key,
+        minval=jnp.finfo(theta.dtype).tiny,  # ensure never 0, but small value
+        maxval=1.0,
+        dtype=theta.dtype,
     )
+
+    # log_slice = -H(theta,r) + log (v)
+    log_slice = -hamiltonian(theta, momentum, log_prob) + jnp.log(v)
 
     # initialize state, potential candidates
     state = IntegratorState(theta, momentum, jax.grad(log_prob)(theta))
