@@ -3,7 +3,6 @@ from collections.abc import Callable
 from pathlib import Path
 
 import jax
-import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.figure import Figure
@@ -15,9 +14,8 @@ from sampling_based_inference.samplers.langevin import (
 )
 from sampling_based_inference.samplers.metropolis_hastings import run_mh
 from sampling_based_inference.samplers.nuts import run_nuts
-from sampling_based_inference.targets.banana import banana_log_prob
 from sampling_based_inference.visualization import (
-    evaluate_target_grid,
+    TargetGrid,
     plot_leapfrog_path,
     plot_sampler_path,
     plot_sampler_summary,
@@ -220,35 +218,27 @@ def run_nuts_demo(
     _save_demo(figure, output_path)
 
 
-def run_banana_mh_summary(output_dir: Path) -> None:
-    """Render two views of the same off-mode random-walk MH chain."""
-    positions, accepted, _ = run_mh(
-        initial_theta=jnp.array([-2.0, -0.5]),
-        log_prob=banana_log_prob,
-        step_size=1.0,
-        num_steps=1000,
-        rng_key=jax.random.key(42),
+def save_coverage_summary(
+    grid: TargetGrid,
+    positions: jax.Array,
+    *,
+    axis_limits: tuple[float, float],
+    title: str,
+    output_path: Path,
+    show_marginals: bool = True,
+) -> None:
+    """Save coverage of the retained states on the target's shared axes."""
+    if not np.isfinite(positions).all():
+        raise ValueError(f"{title}: chain contains non-finite positions")
+    figure = plot_sampler_summary(
+        grid,
+        positions,
+        xlim=axis_limits,
+        ylim=axis_limits,
+        title=title,
+        show_marginals=show_marginals,
     )
-    logger.info("Banana MH summary: accepted %d of %d.", accepted.sum(), accepted.size)
-
-    # Cover six standard deviations in x and the downward-curving left/right tails
-    # in y. Both marginal integrals use this larger grid before the plot is cropped.
-    grid = evaluate_target_grid(
-        banana_log_prob, np.linspace(-12, 12, 601), np.linspace(-36, 8, 1101)
-    )
-    for show_marginals, filename in (
-        (False, "mh_banana_summary.pdf"),
-        (True, "mh_banana_summary_marginals.pdf"),
-    ):
-        figure = plot_sampler_summary(
-            grid,
-            positions,
-            xlim=(-6, 6),
-            ylim=(-6, 6),
-            title="Random-walk MH on the banana target",
-            show_marginals=show_marginals,
-        )
-        _save_demo(figure, output_dir / filename)
+    _save_demo(figure, output_path)
 
 
 def _save_demo(figure: Figure, path: Path) -> None:

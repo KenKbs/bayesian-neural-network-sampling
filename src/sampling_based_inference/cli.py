@@ -6,12 +6,22 @@ from functools import partial
 from pathlib import Path
 from typing import Annotated
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 import typer
 
 from sampling_based_inference import demos
+from sampling_based_inference.samplers.hamiltonian import run_hmc
+from sampling_based_inference.samplers.langevin import (
+    run_adjusted_langevin,
+    run_unadjusted_langevin,
+)
+from sampling_based_inference.samplers.metropolis_hastings import run_mh
+from sampling_based_inference.samplers.nuts import run_nuts
 from sampling_based_inference.targets.banana import banana_log_prob
 from sampling_based_inference.targets.gaussian_mixture import gaussian_mixture_log_prob
+from sampling_based_inference.visualization import evaluate_target_grid
 
 
 class Sampler(StrEnum):
@@ -38,6 +48,9 @@ def run_plots(sampler: Sampler, target: Target, output_dir: Path) -> None:
             log_prob = banana_log_prob
             start = jnp.array([0.0, 1.2])
             limits = (-6.0, 6.0)
+            summary_start = jnp.array([-2.0, -0.5])
+            # Integrate across the curved tails, beyond the visible plot.
+            x, y = np.linspace(-12, 12, 601), np.linspace(-36, 8, 1101)
         else:
             log_prob = partial(
                 gaussian_mixture_log_prob,
@@ -46,30 +59,86 @@ def run_plots(sampler: Sampler, target: Target, output_dir: Path) -> None:
             )
             start = jnp.array([-2.0, -2.0])
             limits = (-4.25, 4.25)
+            summary_start = start
+            x = y = np.linspace(-8, 8, 401)
 
+        grid = evaluate_target_grid(log_prob, x, y)
+        summary_log_prob = jax.jit(log_prob)
         runners = {
-            Sampler.MH: partial(demos.run_mh_demo, step_size=1.0 if banana else 0.5),
-            Sampler.ULA: partial(demos.run_ula_demo, step_size=0.1),
-            Sampler.MALA: partial(demos.run_mala_demo, step_size=0.1),
-            Sampler.HMC: partial(
-                demos.run_hmc_demo, step_size=0.1, num_integration_steps=8
+            Sampler.MH: (
+                demos.run_mh_demo,
+                run_mh,
+                {"step_size": 1.0 if banana else 0.5},
             ),
-            Sampler.NUTS: partial(demos.run_nuts_demo, step_size=0.1, max_tree_depth=6),
+            Sampler.ULA: (
+                demos.run_ula_demo,
+                run_unadjusted_langevin,
+                {"step_size": 0.1},
+            ),
+            Sampler.MALA: (
+                demos.run_mala_demo,
+                run_adjusted_langevin,
+                {"step_size": 0.1},
+            ),
+            Sampler.HMC: (
+                demos.run_hmc_demo,
+                run_hmc,
+                {"step_size": 0.1, "num_integration_steps": 8},
+            ),
+            Sampler.NUTS: (
+                demos.run_nuts_demo,
+                run_nuts,
+                {"step_size": 0.1, "max_tree_depth": 6},
+            ),
         }
         methods = runners if sampler == Sampler.ALL else (sampler,)
         suffix = "_banana" if banana else ""
         for method in methods:
-            runners[method](
+            run_path_demo, sample, settings = runners[method]
+            run_path_demo(
                 log_prob,
                 start,
                 num_steps=100,
+                **settings,
                 axis_limits=(-7.0, 6.0)
                 if banana and method == Sampler.NUTS
                 else limits,
                 output_path=output_dir / f"{method}{suffix}_path.pdf",
             )
+            # HMC and NUTS only need chain states for the long run. Leave their
+            # optional leapfrog trajectory recording off.
+            chain = sample(
+                initial_theta=summary_start,
+                log_prob=summary_log_prob,
+                num_steps=1000,
+                rng_key=jax.random.key(42),
+                **settings,
+            )
+            # ULA returns positions directly. Other samplers return them first.
+            positions = chain[0] if isinstance(chain, tuple) else chain
+            label = "Random-walk MH" if banana and method == Sampler.MH else method.name
+            target_label = "the banana target" if banana else "a correlated Gaussian"
+            title = f"{label} on {target_label}"
+            if method in (Sampler.MH, Sampler.MALA, Sampler.HMC):
+                accepted = chain[1]
+                logging.getLogger(__name__).info(
+                    "%s: accepted %d of %d summary proposals.",
+                    title,
+                    accepted.sum(),
+                    accepted.size,
+                )
+            summaries = [(f"{method}_{current}_summary_marginals.pdf", True)]
             if banana and method == Sampler.MH:
-                demos.run_banana_mh_summary(output_dir)
+                summaries.append(("mh_banana_summary.pdf", False))
+            for filename, show_marginals in summaries:
+                demos.save_coverage_summary(
+                    grid,
+                    positions,
+                    axis_limits=limits,
+                    title=title,
+                    output_path=output_dir / filename,
+                    show_marginals=show_marginals,
+                )
 
 
 app = typer.Typer(add_completion=False)

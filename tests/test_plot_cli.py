@@ -1,42 +1,82 @@
+import numpy as np
 from typer.testing import CliRunner
 
 from sampling_based_inference import cli
 
 
 def test_sampler_and_target_selection(monkeypatch):
-    paths = []
-    summaries = []
+    samplers = ("mh", "ula", "mala", "hmc", "nuts")
+    positions = object()
+    grid = object()
+    outputs = []
+    sampled = []
 
     def record_demo(*args, output_path, **kwargs):
-        paths.append(output_path.name)
+        assert kwargs["num_steps"] == 100
+        outputs.append(output_path.name)
 
-    for name in ("mh", "ula", "mala", "hmc", "nuts"):
+    def fake_sampler(name):
+        def sample(*, num_steps, initial_theta, **kwargs):
+            assert num_steps == 1000
+            sampled.append((name, tuple(initial_theta.tolist())))
+            return (
+                positions
+                if name == "ula"
+                else (positions, np.ones(num_steps, dtype=bool))
+            )
+
+        return sample
+
+    def record_summary(
+        target_grid, states, *, axis_limits, output_path, show_marginals, **kwargs
+    ):
+        assert target_grid is grid and states is positions
+        assert show_marginals == output_path.name.endswith("_summary_marginals.pdf")
+        expected_limits = (-6, 6) if "banana" in output_path.name else (-4.25, 4.25)
+        assert axis_limits == expected_limits
+        outputs.append(output_path.name)
+
+    for name in samplers:
         monkeypatch.setattr(cli.demos, f"run_{name}_demo", record_demo)
-    monkeypatch.setattr(cli.demos, "run_banana_mh_summary", summaries.append)
+    for name, function in zip(
+        samplers,
+        (
+            "run_mh",
+            "run_unadjusted_langevin",
+            "run_adjusted_langevin",
+            "run_hmc",
+            "run_nuts",
+        ),
+        strict=True,
+    ):
+        monkeypatch.setattr(cli, function, fake_sampler(name))
+    monkeypatch.setattr(cli, "evaluate_target_grid", lambda *_: grid)
+    monkeypatch.setattr(cli.demos, "save_coverage_summary", record_summary)
 
-    def invoke(*args):
-        paths.clear()
-        summaries.clear()
+    def check(methods, targets, *args):
+        outputs.clear()
+        sampled.clear()
         result = CliRunner().invoke(cli.app, args)
         assert result.exit_code == 0, result.output
-        return sorted(paths), len(summaries)
+        expected, expected_runs = [], []
+        for target in targets:
+            for name in methods:
+                suffix = "_banana" if target == "banana" else ""
+                expected.append(f"{name}{suffix}_path.pdf")
+                expected.append(f"{name}_{target}_summary_marginals.pdf")
+                if name == "mh" and target == "banana":
+                    expected.append("mh_banana_summary.pdf")
+                start = (-2, -0.5) if target == "banana" else (-2, -2)
+                expected_runs.append((name, start))
+        assert sorted(outputs) == sorted(expected)
+        assert sorted(sampled) == sorted(expected_runs)
 
-    samplers = ("mh", "ula", "mala", "hmc", "nuts")
-    banana_files = sorted(f"{s}_banana_path.pdf" for s in samplers)
-    gaussian_files = sorted(f"{s}_path.pdf" for s in samplers)
-    for sampler in samplers:
-        assert (
-            invoke(sampler)
-            == invoke(sampler, "--target", "banana")
-            == ([f"{sampler}_banana_path.pdf"], int(sampler == "mh"))
-        )
-    assert invoke("mh", "--target", "all") == (["mh_banana_path.pdf", "mh_path.pdf"], 1)
-    assert invoke("all") == invoke("all", "--target", "banana") == (banana_files, 1)
-    assert invoke("all", "--target", "gaussian") == (gaussian_files, 0)
-    assert invoke("all", "--target", "all") == (
-        sorted(banana_files + gaussian_files),
-        1,
-    )
+    for name in samplers:
+        check([name], ["banana"], name)
+        check([name], ["gaussian"], name, "--target", "gaussian")
+    check(["mh"], ["banana"], "mh", "--target", "banana")
+    check(samplers, ["banana"], "all")
+    check(samplers, ["banana", "gaussian"], "all", "--target", "all")
 
 
 def test_cli_help_and_invalid_arguments(monkeypatch):

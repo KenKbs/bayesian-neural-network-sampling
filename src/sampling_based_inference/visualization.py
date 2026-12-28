@@ -188,7 +188,7 @@ def plot_sampler_summary(
     ylim: tuple[float, float],
     title: str,
     show_path: bool = False,
-    show_marginals: bool = False,
+    show_marginals: bool = True,
 ) -> Figure:
     """Show chain coverage over a shaded target, with optional empirical marginals."""
     positions = np.asarray(positions)
