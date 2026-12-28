@@ -10,7 +10,12 @@ requires-python = ">=3.13"
 dependencies = [
     "jax>=0.12.1",
     "matplotlib>=3.11.2",
+    "numpy>=2.0",
+    "typer>=0.30.1",
 ]
+
+[project.scripts]
+sampler-plots = "sampling_based_inference.cli:app"
 
 [project.optional-dependencies]
 cuda13 = [

@@ -1,11 +1,16 @@
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib.axes import Axes
+from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 
 def plot_sampler_path(
@@ -15,13 +20,14 @@ def plot_sampler_path(
     xlim: tuple[float, float],
     ylim: tuple[float, float],
     position_label: str | None = "Chain position",
+    show_path: bool = True,
 ) -> Figure:
     """Plot a 2D sampler path over the target's log-density contours.
 
     The first row of positions is the starting point. Pass the same axis
     limits for each sampler to compare their paths against the same contours.
     Positions after the start are marked and labeled with position_label.
-    Pass None to hide those markers.
+    Pass None to hide those markers or show_path=False to hide connecting lines.
     """
     # setup plot and draw contours
     figure, ax = plt.subplots(figsize=(6, 5.7), layout="constrained")
@@ -29,7 +35,10 @@ def plot_sampler_path(
 
     # Draw orange parameter path
     positions = jax.device_get(positions)
-    ax.plot(positions[:, 0], positions[:, 1], color="#B94C20", linewidth=1.5, alpha=0.7)
+    if show_path:
+        ax.plot(
+            positions[:, 0], positions[:, 1], color="#B94C20", linewidth=1.5, alpha=0.7
+        )
     # Mark the start
     ax.scatter(
         *positions[0], color="#253A54", edgecolor="white", zorder=3, label="Start"
@@ -91,28 +100,167 @@ def _draw_target_contours(
     ylim: tuple[float, float],
 ) -> None:
     """Draw the target's log-density contours on an existing Axes."""
-    # Define the resolution of x,y grid 200x200 = 40k locations
-    x = jnp.linspace(*xlim, 200)
-    y = jnp.linspace(*ylim, 200)
-    x_grid, y_grid = jnp.meshgrid(x, y)
-    grid_points = jnp.stack((x_grid.ravel(), y_grid.ravel()), axis=1)
-
-    # Evaluate log_density for each point on the grid
-    log_density = jax.vmap(log_prob)(grid_points).reshape(x_grid.shape)
-
-    # get contours at fixed log-density drops from the grid maximum.
-    relative_log_density = log_density - log_density.max()
-    x_grid, y_grid, relative_log_density = jax.device_get(
-        (x_grid, y_grid, relative_log_density)
+    grid = evaluate_target_grid(
+        log_prob, np.linspace(*xlim, 200), np.linspace(*ylim, 200)
     )
-
-    # Draw contours
     ax.contour(
-        x_grid,
-        y_grid,
-        relative_log_density,
+        grid.x,
+        grid.y,
+        grid.relative_log_density,
         levels=[-8.0, -4.5, -2.0, -0.5],
         colors="#859CB6",
         linewidths=1.2,
         linestyles="solid",
     )
+
+
+@dataclass
+class TargetGrid:
+    """Relative log density on a rectangular grid, indexed in (y, x) order."""
+
+    x: np.ndarray
+    y: np.ndarray
+    relative_log_density: np.ndarray
+
+    def marginal_densities(self) -> tuple[np.ndarray, np.ndarray]:
+        """Integrate over the full grid and normalize both curves to unit area."""
+        density = np.exp(self.relative_log_density)
+        marginal_x = np.trapezoid(density, self.y, axis=0)
+        marginal_y = np.trapezoid(density, self.x, axis=1)
+        mass = np.trapezoid(marginal_x, self.x)
+        return marginal_x / mass, marginal_y / mass
+
+
+def evaluate_target_grid(
+    log_prob: Callable[[jax.Array], jax.Array], x: np.ndarray, y: np.ndarray
+) -> TargetGrid:
+    """Evaluate the scalar target once at each (x, y) pair."""
+    x_grid, y_grid = jnp.meshgrid(x, y)
+    points = jnp.stack((x_grid.ravel(), y_grid.ravel()), axis=1)
+    log_density = jax.vmap(log_prob)(points).reshape(x_grid.shape)
+    return TargetGrid(x, y, np.asarray(log_density - log_density.max()))
+
+
+_TARGET = "#316d92"
+_SAMPLE = "#ad481d"
+_INK = "#213543"
+_DENSITY_CMAP = LinearSegmentedColormap.from_list(
+    "banana_density", ["#ffffff", "#e7f2f6", "#b8d7e5", "#76abca"]
+)
+
+
+def plot_marginal_distribution(
+    ax: Axes,
+    samples: np.ndarray,
+    coordinates: np.ndarray,
+    reference: np.ndarray,
+    limits: tuple[float, float],
+    *,
+    horizontal: bool = False,
+) -> None:
+    """Overlay the empirical histogram and target marginal on one coordinate axis."""
+    counts, edges = np.histogram(samples, bins=32, range=limits)
+    # Normalize by all draws so clipping the view preserves the density scale.
+    heights = counts / (len(samples) * np.diff(edges))
+    ax.stairs(
+        heights,
+        edges,
+        orientation="horizontal" if horizontal else "vertical",
+        fill=True,
+        color=_SAMPLE,
+        alpha=0.36,
+        linewidth=0,
+    )
+    if horizontal:
+        ax.plot(reference, coordinates, color=_TARGET, lw=1.5)
+        ax.set_xlim(left=0)
+    else:
+        ax.plot(coordinates, reference, color=_TARGET, lw=1.5)
+        ax.set_ylim(bottom=0)
+    ax.set_axis_off()
+
+
+def plot_sampler_summary(
+    grid: TargetGrid,
+    positions: jax.Array,
+    *,
+    xlim: tuple[float, float],
+    ylim: tuple[float, float],
+    title: str,
+    show_path: bool = False,
+    show_marginals: bool = False,
+) -> Figure:
+    """Show chain coverage over a shaded target, with optional empirical marginals."""
+    positions = np.asarray(positions)
+    draws = positions[1:]
+    if not len(draws):
+        raise ValueError("A coverage summary requires at least one transition.")
+
+    figure, ax = plt.subplots(figsize=(3.6, 3.8), facecolor="white")
+    figure.subplots_adjust(left=0.15, right=0.97, bottom=0.18, top=0.89)
+    figure.suptitle(title, y=0.975, fontsize=11, color=_INK, weight="bold")
+    density = np.exp(grid.relative_log_density)
+    ax.contourf(
+        grid.x, grid.y, density, levels=np.linspace(0, 1, 25), cmap=_DENSITY_CMAP
+    )
+    ax.contour(
+        grid.x,
+        grid.y,
+        density,
+        levels=(0.03, 0.2, 0.55, 0.85),
+        colors=_TARGET,
+        alpha=0.5,
+        linewidths=0.55,
+    )
+    if show_path:
+        ax.plot(*positions.T, color=_SAMPLE, alpha=0.32, lw=0.65)
+    ax.scatter(*draws.T, s=6, c=_SAMPLE, linewidths=0, alpha=0.45, zorder=3)
+    start = ax.scatter(
+        *positions[0],
+        s=32,
+        marker="D",
+        c=_INK,
+        edgecolors="white",
+        linewidths=0.9,
+        zorder=4,
+        label="Start",
+    )
+    ax.set(
+        aspect="equal", xlim=xlim, ylim=ylim, xlabel=r"$\theta_1$", ylabel=r"$\theta_2$"
+    )
+    ax.tick_params(labelsize=8, length=2.5, colors=_INK, pad=2)
+    for spine in ax.spines.values():
+        spine.set_color("#aab8bf")
+        spine.set_linewidth(0.65)
+    if show_marginals:
+        divider = make_axes_locatable(ax)
+        top = divider.append_axes("top", size="20%", pad=0.06, sharex=ax)
+        right = divider.append_axes("right", size="20%", pad=0.06, sharey=ax)
+        marginal_x, marginal_y = grid.marginal_densities()
+        plot_marginal_distribution(top, draws[:, 0], grid.x, marginal_x, xlim)
+        plot_marginal_distribution(
+            right, draws[:, 1], grid.y, marginal_y, ylim, horizontal=True
+        )
+
+    target_key = Line2D([], [], color=_TARGET, lw=1.6, label="Target")
+    draws_key = Line2D(
+        [],
+        [],
+        marker="o",
+        linestyle="none",
+        color=_SAMPLE,
+        markersize=4,
+        label=f"{len(draws):,} draws",
+    )
+    figure.legend(
+        handles=[target_key, draws_key, start],
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.01),
+        ncols=3,
+        frameon=False,
+        fontsize=8,
+        handlelength=1.1,
+        handletextpad=0.4,
+        columnspacing=1.4,
+    )
+    return figure
