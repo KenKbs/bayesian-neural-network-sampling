@@ -12,6 +12,7 @@ import numpy as np
 import typer
 
 from sampling_based_inference import demos
+from sampling_based_inference.animation import export_mh_frames
 from sampling_based_inference.samplers.hamiltonian import run_hmc
 from sampling_based_inference.samplers.langevin import (
     run_adjusted_langevin,
@@ -39,7 +40,28 @@ class Target(StrEnum):
     ALL = "all"
 
 
-def run_plots(sampler: Sampler, target: Target, output_dir: Path) -> None:
+class Output(StrEnum):
+    ALL = "all"
+    STATIC = "static"
+    FRAMES = "frames"
+
+
+def run_plots(
+    sampler: Sampler,
+    target: Target,
+    output_dir: Path,
+    *,
+    only: Output = Output.ALL,
+    draws: int = 1000,
+    frame_marginals: bool = True,
+) -> None:
+    if only == Output.FRAMES:
+        if sampler not in (Sampler.MH, Sampler.ALL):
+            raise typer.BadParameter(
+                "Frames are available for MH.", param_hint="--only"
+            )
+        sampler = Sampler.MH
+
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     targets = (Target.BANANA, Target.GAUSSIAN) if target == Target.ALL else (target,)
     for current in targets:
@@ -95,38 +117,55 @@ def run_plots(sampler: Sampler, target: Target, output_dir: Path) -> None:
         suffix = "_banana" if banana else ""
         for method in methods:
             run_path_demo, sample, settings = runners[method]
-            run_path_demo(
-                log_prob,
-                start,
-                num_steps=100,
-                **settings,
-                axis_limits=(-7.0, 6.0)
-                if banana and method == Sampler.NUTS
-                else limits,
-                output_path=output_dir / f"{method}{suffix}_path.pdf",
-            )
+            if only != Output.FRAMES:
+                run_path_demo(
+                    log_prob,
+                    start,
+                    num_steps=100,
+                    **settings,
+                    axis_limits=(-7.0, 6.0)
+                    if banana and method == Sampler.NUTS
+                    else limits,
+                    output_path=output_dir / f"{method}{suffix}_path.pdf",
+                )
             # HMC and NUTS only need chain states for the long run. Leave their
             # optional leapfrog trajectory recording off.
             chain = sample(
                 initial_theta=summary_start,
                 log_prob=summary_log_prob,
-                num_steps=1000,
+                num_steps=draws,
                 rng_key=jax.random.key(42),
                 **settings,
             )
             # ULA returns positions directly. Other samplers return them first.
-            positions = chain[0] if isinstance(chain, tuple) else chain
+            positions = (
+                chain.positions
+                if method == Sampler.MH
+                else (chain[0] if isinstance(chain, tuple) else chain)
+            )
             label = "Random-walk MH" if banana and method == Sampler.MH else method.name
             target_label = "the banana target" if banana else "a correlated Gaussian"
             title = f"{label} on {target_label}"
             if method in (Sampler.MH, Sampler.MALA, Sampler.HMC):
-                accepted = chain[1]
+                accepted = chain.accepted if method == Sampler.MH else chain[1]
                 logging.getLogger(__name__).info(
                     "%s: accepted %d of %d summary proposals.",
                     title,
                     accepted.sum(),
                     accepted.size,
                 )
+            if method == Sampler.MH and only != Output.STATIC:
+                export_mh_frames(
+                    grid,
+                    chain,
+                    step_size=settings["step_size"],
+                    limits=limits,
+                    title=title,
+                    output_dir=output_dir / "animations" / "mh" / current,
+                    show_marginals=frame_marginals,
+                )
+            if only == Output.FRAMES:
+                continue
             summaries = [(f"{method}_{current}_summary_marginals.pdf", True)]
             if banana and method == Sampler.MH:
                 summaries.append(("mh_banana_summary.pdf", False))
@@ -150,6 +189,27 @@ def generate(
     target: Annotated[
         Target, typer.Option(help="Target distribution, or both.")
     ] = Target.BANANA,
+    only: Annotated[
+        Output, typer.Option(help="Select static PDFs, animation frames, or both.")
+    ] = Output.ALL,
+    draws: Annotated[
+        int,
+        typer.Option(min=1, help="Transitions for coverage summaries and animations."),
+    ] = 1000,
+    frame_marginals: Annotated[
+        bool,
+        typer.Option(
+            "--frame-marginals/--no-frame-marginals",
+            help="Display marginal histograms in animation frames.",
+        ),
+    ] = True,
 ) -> None:
     """Generate the selected sampler figures in outputs/."""
-    run_plots(sampler, target, Path("outputs"))
+    run_plots(
+        sampler,
+        target,
+        Path("outputs"),
+        only=only,
+        draws=draws,
+        frame_marginals=frame_marginals,
+    )

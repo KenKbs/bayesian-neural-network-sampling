@@ -48,7 +48,7 @@ def run_mh_demo(
         output_path: Destination for the figure, including its file extension.
     """
     # Run MH
-    positions, accepted, probabilities = run_mh(
+    result = run_mh(
         initial_theta=initial_theta,
         log_prob=log_prob,
         step_size=step_size,
@@ -58,14 +58,19 @@ def run_mh_demo(
 
     # logging
     logger.info(
-        f"Recorded {positions.shape[0]} positions including the starting point."
+        f"Recorded {result.positions.shape[0]} positions including the starting point."
     )
-    logger.info(f"Accepted {int(accepted.sum())} of {accepted.size} proposals.")
+    logger.info(
+        f"Accepted {int(result.accepted.sum())} of {result.accepted.size} proposals."
+    )
+    probabilities = result.acceptance_probabilities
     if probabilities.size:
         logger.info(f"Mean acceptance probability: {float(probabilities.mean()):.1%}")
 
     # Plot MH
-    figure = plot_sampler_path(log_prob, positions, xlim=axis_limits, ylim=axis_limits)
+    figure = plot_sampler_path(
+        log_prob, result.positions, xlim=axis_limits, ylim=axis_limits
+    )
     figure.suptitle("Random-walk Metropolis–Hastings")
 
     # Save plot

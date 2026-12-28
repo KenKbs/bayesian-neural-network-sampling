@@ -2,6 +2,7 @@ import numpy as np
 from typer.testing import CliRunner
 
 from sampling_based_inference import cli
+from sampling_based_inference.samplers.metropolis_hastings import MHResult
 
 
 def test_sampler_and_target_selection(monkeypatch):
@@ -19,6 +20,8 @@ def test_sampler_and_target_selection(monkeypatch):
         def sample(*, num_steps, initial_theta, **kwargs):
             assert num_steps == 1000
             sampled.append((name, tuple(initial_theta.tolist())))
+            if name == "mh":
+                return MHResult(positions, np.ones(num_steps, dtype=bool), None, None)
             return (
                 positions
                 if name == "ula"
@@ -26,6 +29,13 @@ def test_sampler_and_target_selection(monkeypatch):
             )
 
         return sample
+
+    def record_frames(target_grid, result, *, output_dir, show_marginals, **kwargs):
+        assert target_grid is grid and result.positions is positions
+        assert show_marginals
+        outputs.append(f"frames-{output_dir.name}")
+
+    monkeypatch.setattr(cli, "export_mh_frames", record_frames)
 
     def record_summary(
         target_grid, states, *, axis_limits, output_path, show_marginals, **kwargs
@@ -64,6 +74,8 @@ def test_sampler_and_target_selection(monkeypatch):
                 suffix = "_banana" if target == "banana" else ""
                 expected.append(f"{name}{suffix}_path.pdf")
                 expected.append(f"{name}_{target}_summary_marginals.pdf")
+                if name == "mh":
+                    expected.append(f"frames-{target}")
                 if name == "mh" and target == "banana":
                     expected.append("mh_banana_summary.pdf")
                 start = (-2, -0.5) if target == "banana" else (-2, -2)

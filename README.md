@@ -25,3 +25,49 @@ normalization. The banana MH command also writes its joint-only pilot PDF from
 the same chain.
 
 The original `uv run main.py` entry point runs all samplers on both targets.
+
+## Random-walk MH animation
+
+`uv run sampler-plots mh --target all` generates static figures and numbered
+PNG frames for the banana and Gaussian. Use `--only static` or `--only frames`
+to generate one output type. With `all --only frames`, only MH runs.
+
+```bash
+uv run sampler-plots mh --only frames --draws 500
+uv run sampler-plots mh --target gaussian --no-frame-marginals
+```
+
+The first 12 transitions show the Gaussian proposal scale (dashed circle of
+radius σ), the proposed position, and the decision with its acceptance probability
+α. The dark ring marks the chain's current position. Green marks an accepted
+proposal and a red cross marks a rejected one. The histograms update once per
+decision on fixed density scales. Orange arrowheads mark bars that extend
+beyond the panel. The remaining draws appear in up to 24 batches, ending on the
+coverage view. `--draws` sets the length of the coverage run for every sampler
+(default 1,000). The animation uses that same run. `--no-frame-marginals` applies
+to the frames alone.
+
+Each sequence includes a standalone Beamer example with its exact frame range.
+To build the banana example, run the following from the project directory:
+
+```bash
+cd outputs/animations/mh/banana
+pdflatex example.tex
+pdflatex example.tex
+```
+
+For the 1,000-draw sequence, load `animate` in your Beamer preamble and use
+the following inside a frame. Adjust the prefix to match where you put the
+images in your deck. For different draw counts, use the bounds in the generated
+`example.tex`. Playback uses 3 frames per second in an animation-capable PDF viewer.
+
+```tex
+\animategraphics[controls,poster=last,width=\linewidth]{3}{outputs/animations/mh/banana/frame_}{0000}{0060}
+```
+
+### MH return value
+
+`run_mh(...)` always returns an `MHResult` with `positions`, `accepted`,
+`acceptance_probabilities`, and `proposals`. Use these named fields in place
+of unpacking three values. At transition `i`, the chain starts at
+`positions[i]`, tries `proposals[i]`, and finishes at `positions[i + 1]`.

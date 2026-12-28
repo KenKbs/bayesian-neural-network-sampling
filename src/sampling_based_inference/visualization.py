@@ -149,6 +149,12 @@ _DENSITY_CMAP = LinearSegmentedColormap.from_list(
 )
 
 
+def _histogram_density(samples: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    counts, _ = np.histogram(samples, bins=edges)
+    # Normalize by all draws so clipping the view preserves the density scale.
+    return counts / (max(1, len(samples)) * np.diff(edges))
+
+
 def plot_marginal_distribution(
     ax: Axes,
     samples: np.ndarray,
@@ -157,11 +163,11 @@ def plot_marginal_distribution(
     limits: tuple[float, float],
     *,
     horizontal: bool = False,
+    scale_samples: np.ndarray | None = None,
 ) -> None:
-    """Overlay the empirical histogram and target marginal on one coordinate axis."""
-    counts, edges = np.histogram(samples, bins=32, range=limits)
-    # Normalize by all draws so clipping the view preserves the density scale.
-    heights = counts / (len(samples) * np.diff(edges))
+    """Overlay the histogram and target, optionally scaling against the full run."""
+    edges = np.linspace(*limits, 33)
+    heights = _histogram_density(samples, edges)
     ax.stairs(
         heights,
         edges,
@@ -171,12 +177,37 @@ def plot_marginal_distribution(
         alpha=0.36,
         linewidth=0,
     )
+    density_limit = None
+    if scale_samples is not None:
+        target_peak = reference.max()
+        final_peak = _histogram_density(scale_samples, edges).max()
+        margin = ax.margins()[0 if horizontal else 1]
+        # Keep the target legible even when a short run puts every draw in one bin.
+        density_limit = min(
+            max(target_peak, final_peak) * (1 + margin), 2 * target_peak
+        )
+        clipped = heights > density_limit
+        if clipped.any():
+            centers = (edges[:-1] + edges[1:]) / 2
+            marker_density = np.full(np.count_nonzero(clipped), 0.94 * density_limit)
+            marker_x, marker_y = centers[clipped], marker_density
+            if horizontal:
+                marker_x, marker_y = marker_y, marker_x
+            ax.scatter(
+                marker_x,
+                marker_y,
+                marker=">" if horizontal else "^",
+                color=_SAMPLE,
+                s=7,
+                linewidths=0,
+                zorder=1.5,
+            )
     if horizontal:
         ax.plot(reference, coordinates, color=_TARGET, lw=1.5)
-        ax.set_xlim(left=0)
+        ax.set_xlim(left=0, right=density_limit)
     else:
         ax.plot(coordinates, reference, color=_TARGET, lw=1.5)
-        ax.set_ylim(bottom=0)
+        ax.set_ylim(bottom=0, top=density_limit)
     ax.set_axis_off()
 
 
@@ -189,12 +220,16 @@ def plot_sampler_summary(
     title: str,
     show_path: bool = False,
     show_marginals: bool = True,
+    marginal_scale_draws: np.ndarray | None = None,
 ) -> Figure:
-    """Show chain coverage over a shaded target, with optional empirical marginals."""
+    """Show chain coverage over a shaded target, with optional empirical marginals.
+
+    Pass all draws as marginal_scale_draws to fix the density limits across frames.
+    """
     positions = np.asarray(positions)
+    if not len(positions):
+        raise ValueError("A coverage figure requires a starting position.")
     draws = positions[1:]
-    if not len(draws):
-        raise ValueError("A coverage summary requires at least one transition.")
 
     figure, ax = plt.subplots(figsize=(3.6, 3.8), facecolor="white")
     figure.subplots_adjust(left=0.15, right=0.97, bottom=0.18, top=0.89)
@@ -237,9 +272,20 @@ def plot_sampler_summary(
         top = divider.append_axes("top", size="20%", pad=0.06, sharex=ax)
         right = divider.append_axes("right", size="20%", pad=0.06, sharey=ax)
         marginal_x, marginal_y = grid.marginal_densities()
-        plot_marginal_distribution(top, draws[:, 0], grid.x, marginal_x, xlim)
+        scale_x, scale_y = (None, None)
+        if marginal_scale_draws is not None:
+            scale_x, scale_y = np.asarray(marginal_scale_draws).T
         plot_marginal_distribution(
-            right, draws[:, 1], grid.y, marginal_y, ylim, horizontal=True
+            top, draws[:, 0], grid.x, marginal_x, xlim, scale_samples=scale_x
+        )
+        plot_marginal_distribution(
+            right,
+            draws[:, 1],
+            grid.y,
+            marginal_y,
+            ylim,
+            horizontal=True,
+            scale_samples=scale_y,
         )
 
     target_key = Line2D([], [], color=_TARGET, lw=1.6, label="Target")
@@ -250,7 +296,7 @@ def plot_sampler_summary(
         linestyle="none",
         color=_SAMPLE,
         markersize=4,
-        label=f"{len(draws):,} draws",
+        label="1 draw" if len(draws) == 1 else f"{len(draws):,} draws",
     )
     figure.legend(
         handles=[target_key, draws_key, start],
