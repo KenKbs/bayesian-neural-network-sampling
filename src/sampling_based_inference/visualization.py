@@ -225,12 +225,14 @@ def plot_sampler_summary(
     marginal_scale_draws: np.ndarray | None = None,
     x_label_edge_fraction: float | None = None,
     show_latest_draw: bool = True,
+    show_start: bool = True,
 ) -> Figure:
     """Show chain coverage over a shaded target, with optional empirical marginals.
 
     Pass all draws as marginal_scale_draws to fix the density limits across frames.
     Use x_label_edge_fraction to position the label between the last tick and edge.
     An animation can hide the latest scatter point while overlaying a decision marker.
+    Use show_start to control the start marker in the plot while keeping its legend key.
     """
     positions = np.asarray(positions)
     if not len(positions):
@@ -263,8 +265,10 @@ def plot_sampler_summary(
         ax.plot(*positions.T, color=_SAMPLE, alpha=0.32, lw=0.65)
     history = draws if show_latest_draw else draws[:-1]
     ax.scatter(*history.T, s=6, c=_SAMPLE, linewidths=0, alpha=0.45, zorder=3)
+    start_x, start_y = positions[0] if show_start else ([], [])
     start = ax.scatter(
-        *positions[0],
+        start_x,
+        start_y,
         s=32,
         marker="D",
         c=_INK,
