@@ -1,7 +1,17 @@
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+
+
+class MHResult(NamedTuple):
+    """Proposal i starts at positions[i] and resolves to positions[i + 1]."""
+
+    positions: jax.Array
+    accepted: jax.Array
+    acceptance_probabilities: jax.Array
+    proposals: jax.Array
 
 
 def mh_step(
@@ -36,7 +46,7 @@ def random_walk_mh_step(
     log_prob: Callable[[jax.Array], jax.Array],
     step_size: float,
     rng_key: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Take one random-walk Metropolis–Hastings step.
 
     Args:
@@ -46,8 +56,8 @@ def random_walk_mh_step(
         rng_key: Fresh JAX random key for this step.
 
     Returns:
-        The next position, a scalar boolean indicating acceptance, and the
-        proposal's scalar acceptance probability.
+        The next position, acceptance flag, acceptance probability, and proposed
+        position (also returned when rejected).
     """
     proposal_key, acceptance_key = jax.random.split(rng_key)
 
@@ -56,7 +66,10 @@ def random_walk_mh_step(
     proposal = theta + step_size * noise
 
     # The proposal is symmetric, so the proposal densities cancel.
-    return mh_step(theta, proposal, log_prob, acceptance_key)
+    next_theta, accepted, probability = mh_step(
+        theta, proposal, log_prob, acceptance_key
+    )
+    return next_theta, accepted, probability, proposal
 
 
 def metropolis_accept_reject(
@@ -83,7 +96,7 @@ def run_mh(
     step_size: float,
     num_steps: int,
     rng_key: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+) -> MHResult:
     """Run a random-walk Metropolis–Hastings chain from an initial position.
 
     Args:
@@ -94,7 +107,7 @@ def run_mh(
         rng_key: Fresh JAX random key for the chain.
 
     Returns:
-        The positions, acceptance flags, and acceptance probabilities. The
+        A fixed MHResult with positions, decisions, probabilities and proposals. The
         positions include the starting position, so the diagnostics at index i
         describe the transition from positions[i] to positions[i + 1].
     """
@@ -103,20 +116,25 @@ def run_mh(
 
     theta = initial_theta
     positions = [theta]
+    proposals = []
     acceptance_flags = []
     acceptance_probabilities = []
 
     for _ in range(num_steps):
         rng_key, step_key = jax.random.split(rng_key)
-        theta, accepted, probability = random_walk_mh_step(
+        theta, accepted, probability, proposal = random_walk_mh_step(
             theta, log_prob, step_size, step_key
         )
         positions.append(theta)
+        proposals.append(proposal)
         acceptance_flags.append(accepted)
         acceptance_probabilities.append(probability)
 
-    return (
+    return MHResult(
         jnp.stack(positions),
         jnp.asarray(acceptance_flags, dtype=jnp.bool_),
         jnp.asarray(acceptance_probabilities),
+        jnp.stack(proposals)
+        if proposals
+        else jnp.empty_like(initial_theta, shape=(0, *initial_theta.shape)),
     )
