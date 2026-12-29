@@ -10,11 +10,17 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle
+from matplotlib.path import Path as MarkerPath
 
 from sampling_based_inference.samplers.metropolis_hastings import MHResult
 from sampling_based_inference.visualization import TargetGrid, plot_sampler_summary
 
 logger = logging.getLogger(__name__)
+
+_PROPOSED = "#666a73"
+_ACCEPTED = "#146742"
+_REJECTED = "#b42e39"
+_CHECKMARK = MarkerPath([(-0.5, 0), (-0.17, -0.34), (0.5, 0.43)])
 
 
 class MHFrame(NamedTuple):
@@ -53,18 +59,23 @@ def plot_mh_frame(
     *,
     step_size: float,
     limits: tuple[float, float],
-    title: str,
     show_marginals: bool,
+    ylim: tuple[float, float] | None = None,
+    title: str | None = None,
+    x_label_edge_fraction: float | None = None,
 ) -> Figure:
     """Render a snapshot from actual chain states, proposals, and decisions."""
+    accepted = frame.phase == "decision" and bool(result.accepted[frame.step - 1])
     fig = plot_sampler_summary(
         grid,
         result.positions[: frame.completed + 1],
         xlim=limits,
-        ylim=limits,
+        ylim=limits if ylim is None else ylim,
         title=title,
         show_marginals=show_marginals,
         marginal_scale_draws=result.positions[1:],
+        x_label_edge_fraction=x_label_edge_fraction,
+        show_latest_draw=not accepted,
     )
     if frame.phase == "coverage":
         return fig
@@ -89,38 +100,40 @@ def plot_mh_frame(
         )
         label = f"Step {frame.step}   ·   Proposal scale σ = {step_size:g}"
         if frame.phase in ("proposal", "decision"):
-            ax.annotate(
-                "",
-                xy=candidate,
-                xytext=origin,
-                arrowprops=dict(arrowstyle="->", color="#6d6479", lw=1.1),
-                zorder=5,
-            )
             if frame.phase == "proposal":
+                arrow_color = _PROPOSED
                 label = f"Step {frame.step}   ·   Proposed position"
                 ax.scatter(
                     *candidate,
                     marker="o",
                     s=36,
                     facecolors="white",
-                    edgecolors="#685377",
+                    edgecolors=arrow_color,
                     linewidths=1.4,
                     zorder=7,
                 )
             else:
-                accepted = bool(result.accepted[i])
                 outcome = "Accepted" if accepted else "Rejected"
-                color = "#146742" if accepted else "#b42e39"
+                color = arrow_color = _ACCEPTED if accepted else _REJECTED
                 alpha = result.acceptance_probabilities[i]
                 label = f"Step {frame.step}   ·   {outcome}   ·   α = {alpha:.2g}"
-                ax.scatter(
+                ax.plot(
                     *candidate,
-                    marker="o" if accepted else "x",
-                    s=39,
-                    color=color,
-                    linewidths=1.7,
+                    linestyle="none",
+                    marker=_CHECKMARK if accepted else "x",
+                    markersize=6.25,
+                    markerfacecolor="none",
+                    markeredgecolor=color,
+                    markeredgewidth=1.7,
                     zorder=7,
                 )
+            ax.annotate(
+                "",
+                xy=candidate,
+                xytext=origin,
+                arrowprops=dict(arrowstyle="->", color=arrow_color, lw=1.1, shrinkB=4),
+                zorder=5,
+            )
     ax.scatter(
         *result.positions[frame.completed],
         s=85,
@@ -129,21 +142,28 @@ def plot_mh_frame(
         linewidths=1.2,
         zorder=6,
     )
-    fig.text(0.5, 0.905, label, ha="center", va="bottom", color=color, fontsize=8)
+    y, alignment = (0.905, "bottom") if title else (0.987, "top")
+    fig.text(0.5, y, label, ha="center", va=alignment, color=color, fontsize=8)
     return fig
 
 
 def _beamer_example(last_frame: int) -> str:
     return (
         r"""\documentclass[8pt]{beamer}
+\usefonttheme{professionalfonts}
+\usefonttheme[onlymath]{serif}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
 \usepackage{animate}
 \setbeamertemplate{navigation symbols}{}
 \begin{document}
-\begin{frame}{Random-walk Metropolis--Hastings}
+\begin{frame}[t]{Metropolis--Hastings}
 \centering
-\animategraphics[controls,poster=last,width=.44\textwidth]{3}{frame_}{0000}"""
+\makebox[\linewidth][c]{%
+  \animategraphics[controls,poster=last,width=.96\paperwidth,totalheight=.84\paperheight,%
+    keepaspectratio]{3}{frame_}{0000}"""
         + f"{{{last_frame:04d}}}\n"
-        + "\\end{frame}\n\\end{document}\n"
+        + "}\n\\end{frame}\n\\end{document}\n"
     )
 
 
@@ -184,6 +204,8 @@ def export_mh_frames(
     title: str,
     output_dir: Path,
     show_marginals: bool = True,
+    ylim: tuple[float, float] | None = None,
+    x_label_edge_fraction: float | None = None,
 ) -> None:
     """Save fixed-size PNGs and a Beamer example that references this frame range."""
     # Transfer the recorded run from JAX once, before rendering individual frames.
@@ -201,11 +223,12 @@ def export_mh_frames(
                 frame,
                 step_size=step_size,
                 limits=limits,
-                title=title,
                 show_marginals=show_marginals,
+                ylim=ylim,
+                x_label_edge_fraction=x_label_edge_fraction,
             )
             try:
-                figure.savefig(staged / f"frame_{index:04d}.png", dpi=180)
+                figure.savefig(staged / f"frame_{index:04d}.png", dpi=360)
             finally:
                 plt.close(figure)
         (staged / "example.tex").write_text(_beamer_example(index), encoding="utf-8")

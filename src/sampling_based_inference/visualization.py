@@ -10,6 +10,8 @@ from matplotlib.axes import Axes
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator
+from matplotlib.transforms import ScaledTranslation
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 
@@ -217,23 +219,33 @@ def plot_sampler_summary(
     *,
     xlim: tuple[float, float],
     ylim: tuple[float, float],
-    title: str,
+    title: str | None = None,
     show_path: bool = False,
     show_marginals: bool = True,
     marginal_scale_draws: np.ndarray | None = None,
+    x_label_edge_fraction: float | None = None,
+    show_latest_draw: bool = True,
 ) -> Figure:
     """Show chain coverage over a shaded target, with optional empirical marginals.
 
     Pass all draws as marginal_scale_draws to fix the density limits across frames.
+    Use x_label_edge_fraction to position the label between the last tick and edge.
+    An animation can hide the latest scatter point while overlaying a decision marker.
     """
     positions = np.asarray(positions)
     if not len(positions):
         raise ValueError("A coverage figure requires a starting position.")
     draws = positions[1:]
 
-    figure, ax = plt.subplots(figsize=(3.6, 3.8), facecolor="white")
-    figure.subplots_adjust(left=0.15, right=0.97, bottom=0.18, top=0.89)
-    figure.suptitle(title, y=0.975, fontsize=11, color=_INK, weight="bold")
+    top_margin = 0.89 if title else 0.94
+    if xlim[1] - xlim[0] > ylim[1] - ylim[0]:
+        figure, ax = plt.subplots(figsize=(4.45, 3.15), facecolor="white")
+        figure.subplots_adjust(left=0.085, right=0.98, bottom=0.17, top=top_margin)
+    else:
+        figure, ax = plt.subplots(figsize=(3.6, 3.55), facecolor="white")
+        figure.subplots_adjust(left=0.13, right=0.98, bottom=0.155, top=top_margin)
+    if title:
+        figure.suptitle(title, y=0.975, fontsize=11, color=_INK, weight="bold")
     density = np.exp(grid.relative_log_density)
     ax.contourf(
         grid.x, grid.y, density, levels=np.linspace(0, 1, 25), cmap=_DENSITY_CMAP
@@ -249,7 +261,8 @@ def plot_sampler_summary(
     )
     if show_path:
         ax.plot(*positions.T, color=_SAMPLE, alpha=0.32, lw=0.65)
-    ax.scatter(*draws.T, s=6, c=_SAMPLE, linewidths=0, alpha=0.45, zorder=3)
+    history = draws if show_latest_draw else draws[:-1]
+    ax.scatter(*history.T, s=6, c=_SAMPLE, linewidths=0, alpha=0.45, zorder=3)
     start = ax.scatter(
         *positions[0],
         s=32,
@@ -260,10 +273,22 @@ def plot_sampler_summary(
         zorder=4,
         label="Start",
     )
-    ax.set(
-        aspect="equal", xlim=xlim, ylim=ylim, xlabel=r"$\theta_1$", ylabel=r"$\theta_2$"
-    )
+    ax.set(aspect="equal", xlim=xlim, ylim=ylim, ylabel=r"$\theta_2$")
     ax.tick_params(labelsize=8, length=2.5, colors=_INK, pad=2)
+    ax.xaxis.set_major_locator(MaxNLocator(nbins=6, integer=True))
+    ticks = ax.get_xticks()
+    last_tick = ticks[ticks <= xlim[1]][-1]
+    tick_label = ax.xaxis.get_major_ticks()[0].label1
+    label_transform = tick_label.get_transform()
+    if x_label_edge_fraction is not None:
+        label_x = last_tick + x_label_edge_fraction * (xlim[1] - last_tick)
+        alignment = "center"
+    else:
+        label_x = last_tick
+        alignment = "left"
+        label_transform += ScaledTranslation(9 / 72, 0, figure.dpi_scale_trans)
+    ax.set_xlabel(r"$\theta_1$", fontsize=9, ha=alignment, va=tick_label.get_va())
+    ax.xaxis.set_label_coords(label_x, 0, transform=label_transform)
     for spine in ax.spines.values():
         spine.set_color("#aab8bf")
         spine.set_linewidth(0.65)
@@ -302,6 +327,7 @@ def plot_sampler_summary(
         handles=[target_key, draws_key, start],
         loc="lower center",
         bbox_to_anchor=(0.5, 0.01),
+        borderaxespad=0,
         ncols=3,
         frameon=False,
         fontsize=8,

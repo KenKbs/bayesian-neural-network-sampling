@@ -29,7 +29,7 @@ The original `uv run main.py` entry point runs all samplers on both targets.
 ## Random-walk MH animation
 
 `uv run sampler-plots mh --target all` generates static figures and numbered
-PNG frames for the banana and Gaussian. Use `--only static` or `--only frames`
+360 dpi PNG frames for the banana and Gaussian. Use `--only static` or `--only frames`
 to generate one output type. With `all --only frames`, only MH runs.
 
 ```bash
@@ -39,9 +39,10 @@ uv run sampler-plots mh --target gaussian --no-frame-marginals
 
 The first 12 transitions show the Gaussian proposal scale (dashed circle of
 radius σ), the proposed position, and the decision with its acceptance probability
-α. The dark ring marks the chain's current position. Green marks an accepted
-proposal and a red cross marks a rejected one. The histograms update once per
-decision on fixed density scales. Orange arrowheads mark bars that extend
+α. The dark ring marks the chain's current position. A gray circle marks the
+proposal, a green checkmark marks acceptance, and a red cross marks rejection.
+The arrow matches each state. The histograms update once per decision on fixed
+density scales. Orange arrowheads mark bars that extend
 beyond the panel. The remaining draws appear in up to 24 batches, ending on the
 coverage view. `--draws` sets the length of the coverage run for every sampler
 (default 1,000). The animation uses that same run. `--no-frame-marginals` applies

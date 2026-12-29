@@ -29,15 +29,23 @@ def test_summary_uses_post_transition_states_and_shared_limits():
         fig = plot_sampler_summary(
             grid,
             positions,
-            title="MH",
             xlim=limits,
             ylim=limits,
             show_marginals=with_marginals,
             show_path=with_marginals,
         )
         try:
+            fig.canvas.draw()
             ax = fig.axes[0]
+            assert not fig.texts
             assert ax.get_xlim() == ax.get_ylim() == limits
+            last_tick = next(
+                tick for tick in ax.xaxis.get_major_ticks() if tick.get_loc() == 2
+            )
+            tick_box = last_tick.label1.get_window_extent()
+            label_box = ax.xaxis.label.get_window_extent()
+            assert label_box.x0 > tick_box.x1
+            np.testing.assert_allclose(label_box.y1, tick_box.y1, atol=1)
             assert len(ax.lines) == int(with_marginals)
             assert len(fig.axes) == (3 if with_marginals else 1)
             if with_marginals:

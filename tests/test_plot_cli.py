@@ -30,20 +30,38 @@ def test_sampler_and_target_selection(monkeypatch):
 
         return sample
 
-    def record_frames(target_grid, result, *, output_dir, show_marginals, **kwargs):
+    def record_frames(
+        target_grid, result, *, output_dir, show_marginals, limits, ylim, **kwargs
+    ):
         assert target_grid is grid and result.positions is positions
         assert show_marginals
+        assert kwargs["x_label_edge_fraction"] == (
+            0.65 if output_dir.name == "banana" else None
+        )
+        expected = (
+            ((-5.5, 5.5), (-4.5, 3.0))
+            if output_dir.name == "banana"
+            else ((-4.25, 4.25), (-4.25, 4.25))
+        )
+        assert (limits, ylim) == expected
         outputs.append(f"frames-{output_dir.name}")
 
     monkeypatch.setattr(cli, "export_mh_frames", record_frames)
 
     def record_summary(
-        target_grid, states, *, axis_limits, output_path, show_marginals, **kwargs
+        target_grid, states, *, axis_limits, output_path, show_marginals, ylim, **kwargs
     ):
         assert target_grid is grid and states is positions
         assert show_marginals == output_path.name.endswith("_summary_marginals.pdf")
-        expected_limits = (-6, 6) if "banana" in output_path.name else (-4.25, 4.25)
-        assert axis_limits == expected_limits
+        assert kwargs["x_label_edge_fraction"] == (
+            0.65 if output_path.name == "mh_banana_summary_marginals.pdf" else None
+        )
+        expected = (
+            ((-5.5, 5.5), (-4.5, 3.0))
+            if "banana" in output_path.name
+            else ((-4.25, 4.25), (-4.25, 4.25))
+        )
+        assert (axis_limits, ylim) == expected
         outputs.append(output_path.name)
 
     for name in samplers:

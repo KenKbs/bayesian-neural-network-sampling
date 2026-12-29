@@ -231,6 +231,8 @@ def save_coverage_summary(
     title: str,
     output_path: Path,
     show_marginals: bool = True,
+    ylim: tuple[float, float] | None = None,
+    x_label_edge_fraction: float | None = None,
 ) -> None:
     """Save coverage of the retained states on the target's shared axes."""
     if not np.isfinite(positions).all():
@@ -239,9 +241,9 @@ def save_coverage_summary(
         grid,
         positions,
         xlim=axis_limits,
-        ylim=axis_limits,
-        title=title,
+        ylim=axis_limits if ylim is None else ylim,
         show_marginals=show_marginals,
+        x_label_edge_fraction=x_label_edge_fraction,
     )
     _save_demo(figure, output_path)
 

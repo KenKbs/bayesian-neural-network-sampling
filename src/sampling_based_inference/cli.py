@@ -84,6 +84,9 @@ def run_plots(
             summary_start = start
             x = y = np.linspace(-8, 8, 401)
 
+        coverage_xlim, coverage_ylim = (
+            ((-5.5, 5.5), (-4.5, 3.0)) if banana else (limits, limits)
+        )
         grid = evaluate_target_grid(log_prob, x, y)
         summary_log_prob = jax.jit(log_prob)
         runners = {
@@ -146,6 +149,7 @@ def run_plots(
             label = "Random-walk MH" if banana and method == Sampler.MH else method.name
             target_label = "the banana target" if banana else "a correlated Gaussian"
             title = f"{label} on {target_label}"
+            x_label_edge_fraction = 0.65 if banana and method == Sampler.MH else None
             if method in (Sampler.MH, Sampler.MALA, Sampler.HMC):
                 accepted = chain.accepted if method == Sampler.MH else chain[1]
                 logging.getLogger(__name__).info(
@@ -159,10 +163,14 @@ def run_plots(
                     grid,
                     chain,
                     step_size=settings["step_size"],
-                    limits=limits,
+                    limits=coverage_xlim,
                     title=title,
                     output_dir=output_dir / "animations" / "mh" / current,
                     show_marginals=frame_marginals,
+                    ylim=coverage_ylim,
+                    x_label_edge_fraction=(
+                        x_label_edge_fraction if frame_marginals else None
+                    ),
                 )
             if only == Output.FRAMES:
                 continue
@@ -173,10 +181,14 @@ def run_plots(
                 demos.save_coverage_summary(
                     grid,
                     positions,
-                    axis_limits=limits,
+                    axis_limits=coverage_xlim,
                     title=title,
                     output_path=output_dir / filename,
                     show_marginals=show_marginals,
+                    ylim=coverage_ylim,
+                    x_label_edge_fraction=(
+                        x_label_edge_fraction if show_marginals else None
+                    ),
                 )
 
 

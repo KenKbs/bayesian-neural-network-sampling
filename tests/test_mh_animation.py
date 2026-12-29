@@ -2,6 +2,8 @@ import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.colors import to_rgba
+from matplotlib.path import Path as MarkerPath
 from typer.testing import CliRunner
 
 from sampling_based_inference import cli
@@ -33,6 +35,48 @@ def test_frame_sequence():
         assert frames[-1] == MHFrame("coverage", n)
         assert [f.completed for f in frames] == sorted(f.completed for f in frames)
         assert len(frames) == 1 + 3 * min(12, n) + max(1, min(24, n - 12))
+
+
+def test_proposal_and_decision_markers_match_their_arrows():
+    result = chain(3)
+    grid = evaluate_target_grid(
+        banana_log_prob, np.linspace(-6, 6, 41), np.linspace(-6, 6, 41)
+    )
+    decision_markers = []
+
+    for frame, color in (
+        (MHFrame("proposal", 3), "#666a73"),
+        (MHFrame("decision", 2), "#b42e39"),
+        (MHFrame("decision", 3), "#146742"),
+    ):
+        figure = plot_mh_frame(
+            grid, result, frame, step_size=1, limits=(-6, 6), show_marginals=False
+        )
+        try:
+            ax = figure.axes[0]
+            assert ax.texts[0].arrow_patch.get_edgecolor() == to_rgba(color)
+            if frame.phase == "proposal":
+                np.testing.assert_array_equal(
+                    ax.collections[-2].get_edgecolors()[0], to_rgba(color)
+                )
+            else:
+                marker = ax.lines[0]
+                decision_markers.append(marker)
+                assert marker.get_markeredgecolor() == color
+                np.testing.assert_array_equal(
+                    marker.get_xydata()[0], result.proposals[frame.step - 1]
+                )
+            np.testing.assert_array_equal(
+                ax.collections[-1].get_offsets()[0], result.positions[frame.completed]
+            )
+        finally:
+            plt.close(figure)
+
+    cross, checkmark = decision_markers
+    assert cross.get_marker() == "x"
+    assert isinstance(checkmark.get_marker(), MarkerPath)
+    assert checkmark.get_markersize() == cross.get_markersize()
+    assert checkmark.get_markeredgewidth() == cross.get_markeredgewidth()
 
 
 def test_marginals_keep_fixed_scales_as_resolved_draws_accumulate():
