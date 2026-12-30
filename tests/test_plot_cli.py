@@ -13,12 +13,13 @@ def test_sampler_and_target_selection(monkeypatch):
     outputs = []
     sampled = []
     recording = []
+    momenta = object()
 
     def record_demo(*args, output_path, **kwargs):
         assert kwargs["num_steps"] == 100
         outputs.append(output_path.name)
 
-    def fake_sampler(name):
+    def fake_sampler(name, *, with_trace=False):
         def sample(*, num_steps, initial_theta, **kwargs):
             assert num_steps == 1000
             sampled.append((name, tuple(initial_theta.tolist())))
@@ -27,8 +28,9 @@ def test_sampler_and_target_selection(monkeypatch):
             if name == "ula":
                 return positions
             if name == "hmc":
-                recording.append(kwargs.get("record_trajectories", False))
-                return positions, np.ones(num_steps, dtype=bool), None, None
+                recording.append(with_trace)
+                result = positions, np.ones(num_steps, dtype=bool), None, None
+                return (*result, momenta) if with_trace else result
             if "trace_steps" in kwargs:
                 assert kwargs["trace_steps"] == 6
                 return NUTSTraceResult(positions, [])
@@ -70,6 +72,8 @@ def test_sampler_and_target_selection(monkeypatch):
                 assert adjustment.positions is positions
             else:
                 assert adjustment is None
+        if method == "hmc":
+            assert chain[-1] is momenta
         outputs.append(f"frames-{method}-{target}")
 
     for animation in ("langevin", "hmc", "nuts"):
@@ -116,6 +120,7 @@ def test_sampler_and_target_selection(monkeypatch):
         lambda summary, destination, title: outputs.append(destination.name),
     )
     monkeypatch.setattr(cli, "run_nuts_with_trace", fake_sampler("nuts"))
+    monkeypatch.setattr(cli, "run_hmc_with_trace", fake_sampler("hmc", with_trace=True))
 
     arguments = ()
 

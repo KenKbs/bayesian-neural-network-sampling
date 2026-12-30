@@ -18,9 +18,7 @@ from sampling_based_inference.animation import (
     _coverage_steps,
     _export_frames,
     _plot_arrow,
-    _plot_current,
     _plot_decision,
-    _plot_proposal,
     _plot_step_label,
 )
 from sampling_based_inference.samplers.langevin import langevin_mean
@@ -37,6 +35,8 @@ _DETAILED_STEPS = 12
 _DRIFT = "#316d92"
 _LANGEVIN_DRIFT = "#4b525b"
 _LANGEVIN_NOISE = "#7c858f"
+_HMC_MOMENTUM = "#7859A6"
+_HMC_MOMENTUM_SCALE = 1.08
 _BACKWARD = "#665681"
 _STOP_LABELS = {
     "u_turn": "U-turn",
@@ -51,6 +51,7 @@ Phase = Literal[
     "proposal",
     "move",
     "decision",
+    "momentum",
     "leapfrog",
     "endpoint",
     "expansion",
@@ -64,6 +65,7 @@ class TransitionFrame(NamedTuple):
     phase: Phase
     step: int
     expansion: int = 0
+    leapfrog_steps: int = 0
 
     @property
     def completed(self) -> int:
@@ -110,6 +112,19 @@ def nuts_frames(
         yield TransitionFrame("coverage", completed)
 
 
+def hmc_frames(draws: int, integration_steps: int) -> Iterator[TransitionFrame]:
+    """Reveal up to three partial trajectories before the Hamiltonian proposal."""
+    prefixes = sorted({quarter * integration_steps // 4 for quarter in (1, 2, 3)} - {0})
+    for frame in transition_frames(
+        draws, ("momentum", "leapfrog", "endpoint", "decision")
+    ):
+        if frame.phase == "leapfrog":
+            for count in prefixes:
+                yield frame._replace(leapfrog_steps=count)
+        else:
+            yield frame
+
+
 def plot_transition_frame(
     layout: FrameLayout,
     positions: np.ndarray,
@@ -117,7 +132,6 @@ def plot_transition_frame(
     overlay: Callable[[Axes, TransitionFrame], tuple[str, str]],
     *,
     accepted: np.ndarray | None = None,
-    show_current: bool = True,
 ) -> Figure:
     highlight_latest = frame.phase in ("noise", "selected") or (
         frame.phase == "decision"
@@ -148,8 +162,6 @@ def plot_transition_frame(
     else:
         detail, color = overlay(ax, frame)
         label = f"Step {frame.step}   ·   {detail}"
-    if show_current:
-        _plot_current(ax, positions[frame.completed])
     _plot_step_label(figure, label, color)
     return figure
 
@@ -163,7 +175,6 @@ def _export_transitions(
     slide_title: str,
     *,
     accepted: np.ndarray | None = None,
-    show_current: bool = True,
 ) -> None:
     if not np.isfinite(positions).all():
         raise ValueError(f"{slide_title}: chain contains non-finite positions")
@@ -174,7 +185,6 @@ def _export_transitions(
             frame,
             overlay,
             accepted=accepted,
-            show_current=show_current,
         )
         for frame in frames
     )
@@ -283,7 +293,6 @@ def export_langevin_frames(
         output_dir,
         slide_title,
         accepted=None if adjustment is None else adjustment.accepted,
-        show_current=False,
     )
 
 
@@ -293,27 +302,48 @@ def _draw_hmc(
     trajectories: np.ndarray,
     accepted: np.ndarray,
     probabilities: np.ndarray,
+    initial_momenta: np.ndarray,
 ) -> tuple[str, str]:
     i = frame.step - 1
     path = trajectories[i]
+    if frame.phase == "momentum":
+        displacement = _HMC_MOMENTUM_SCALE * initial_momenta[i]
+        length = np.linalg.norm(displacement)
+        if np.isfinite(length) and length > 0:
+            ax.annotate(
+                "",
+                xy=path[0] + displacement,
+                xytext=path[0],
+                arrowprops=dict(
+                    arrowstyle="->,head_length=0.25,head_width=0.16",
+                    color=_HMC_MOMENTUM,
+                    lw=1.1,
+                    shrinkA=0,
+                    shrinkB=0,
+                    mutation_scale=min(8, 10 * length),
+                ),
+                zorder=5,
+            )
+        return "Momentum resampling", _INK
+
     color = _PROPOSED
-    label = "Leapfrog proposal"
+    label = "Hamiltonian proposal"
     label_color = _INK
     if frame.phase == "leapfrog":
-        path = path[: len(path) // 2 + 1]
-        label = f"Leapfrog integration   ·   {len(path) - 1} steps"
+        count = frame.leapfrog_steps
+        label = f"Leapfrog integration ({count}/{len(path) - 1})"
+        path = path[: count + 1]
     elif frame.phase == "decision":
         decision = bool(accepted[i])
         color = label_color = _ACCEPTED if decision else _REJECTED
         label = _decision_label(decision, probabilities[i])
         if np.isfinite(path[-1]).all():
             _plot_decision(ax, path[-1], decision)
-    elif np.isfinite(path[-1]).all():
-        _plot_proposal(ax, path[-1])
 
-    ax.plot(*path.T, ".-", color=color, markersize=3, linewidth=1.2, zorder=4)
-    if np.isfinite(path[-2:]).all():
-        _plot_arrow(ax, path[-2], path[-1], color, shrink=0)
+    ax.plot(*path.T, color=color, linewidth=1.2, solid_capstyle="round", zorder=4)
+    if frame.phase != "decision" and np.isfinite(path[-1]).all():
+        size = 9 if frame.phase == "leapfrog" else 18
+        ax.scatter(*path[-1], s=size, color=color, linewidths=0, zorder=7)
     return label, label_color
 
 
@@ -323,19 +353,24 @@ def export_hmc_frames(
     accepted: jax.Array,
     probabilities: jax.Array,
     trajectories: jax.Array,
+    initial_momenta: jax.Array,
     *,
     output_dir: Path,
     slide_title: str,
 ) -> None:
-    states, decisions, alphas, paths = map(
-        np.asarray, (positions, accepted, probabilities, trajectories)
+    states, decisions, alphas, paths, momenta = map(
+        np.asarray, (positions, accepted, probabilities, trajectories, initial_momenta)
     )
     _export_transitions(
         layout,
         states,
-        transition_frames(len(states) - 1, ("leapfrog", "endpoint", "decision")),
+        hmc_frames(len(states) - 1, paths.shape[1] - 1),
         partial(
-            _draw_hmc, trajectories=paths, accepted=decisions, probabilities=alphas
+            _draw_hmc,
+            trajectories=paths,
+            accepted=decisions,
+            probabilities=alphas,
+            initial_momenta=momenta,
         ),
         output_dir,
         slide_title,

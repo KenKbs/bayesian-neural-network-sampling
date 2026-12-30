@@ -13,7 +13,7 @@ import typer
 
 from sampling_based_inference import demos
 from sampling_based_inference.animation import export_mh_frames, write_final_slide
-from sampling_based_inference.samplers.hamiltonian import run_hmc
+from sampling_based_inference.samplers.hamiltonian import run_hmc, run_hmc_with_trace
 from sampling_based_inference.samplers.langevin import (
     run_adjusted_langevin,
     run_unadjusted_langevin,
@@ -143,7 +143,7 @@ def run_plots(
                 )
             recording = {}
             if animate and method == Sampler.HMC:
-                recording = {"record_trajectories": True}
+                sample = run_hmc_with_trace
             elif animate and method == Sampler.NUTS:
                 sample = run_nuts_with_trace
                 recording = {"trace_steps": NUTS_DETAILED_STEPS}

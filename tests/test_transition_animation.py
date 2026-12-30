@@ -8,6 +8,7 @@ from matplotlib.collections import PathCollection
 from matplotlib.colors import to_rgba
 from matplotlib.path import Path as MarkerPath
 
+from sampling_based_inference.samplers.hamiltonian import run_hmc, run_hmc_with_trace
 from sampling_based_inference.samplers.langevin import (
     langevin_step,
     run_adjusted_langevin,
@@ -26,6 +27,7 @@ from sampling_based_inference.transition_animation import (
     _draw_mala,
     _draw_nuts,
     _draw_ula,
+    hmc_frames,
     nuts_frames,
     plot_transition_frame,
     transition_frames,
@@ -198,7 +200,7 @@ def test_ula_reveals_segments_and_clears_them_when_the_sample_joins_history():
         ("move", []),
     ):
         figure = plot_transition_frame(
-            layout, positions, TransitionFrame(phase, 1), overlay, show_current=False
+            layout, positions, TransitionFrame(phase, 1), overlay
         )
         try:
             ax = figure.axes[0]
@@ -259,7 +261,6 @@ def test_mala_uses_langevin_segments_with_mh_decision_markers():
             TransitionFrame(phase, step),
             overlay,
             accepted=result.accepted,
-            show_current=False,
         )
         try:
             ax = figure.axes[0]
@@ -288,6 +289,89 @@ def test_mala_uses_langevin_segments_with_mh_decision_markers():
             plt.close(figure)
 
 
+def test_hmc_records_the_actual_momentum_without_changing_the_chain():
+    initial = jnp.array([-2.0, -0.5])
+    key = jax.random.key(42)
+    traced = run_hmc_with_trace(initial, banana_log_prob, 0.1, 3, 8, key)
+    ordinary = run_hmc(
+        initial, banana_log_prob, 0.1, 3, 8, key, record_trajectories=True
+    )
+    for actual, expected in zip(traced[:4], ordinary, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+    for momentum in traced.initial_momenta:
+        key, step_key = jax.random.split(key)
+        momentum_key, _ = jax.random.split(step_key)
+        np.testing.assert_array_equal(
+            momentum,
+            jax.random.normal(momentum_key, initial.shape, dtype=initial.dtype),
+        )
+
+
+def test_hmc_reveals_the_sampled_direction_and_leapfrog_progress():
+    frames = list(hmc_frames(1000, 8))
+    assert len(frames) == 97
+    assert [frame.phase for frame in frames[:7]] == [
+        "start",
+        "momentum",
+        "leapfrog",
+        "leapfrog",
+        "leapfrog",
+        "endpoint",
+        "decision",
+    ]
+    assert [frame.leapfrog_steps for frame in frames[2:5]] == [2, 4, 6]
+    assert [frame.completed for frame in frames[:7]] == [0, 0, 0, 0, 0, 0, 1]
+    assert frames[-1] == TransitionFrame("coverage", 1000)
+    assert [frame.phase for frame in hmc_frames(1, 1)] == [
+        "start",
+        "momentum",
+        "endpoint",
+        "decision",
+        "coverage",
+    ]
+
+    layout = _layout(marginals=False)
+    path = np.column_stack((np.linspace(-2, 1, 9), np.linspace(0, 1, 9)))
+    states = path[[0, -1]]
+    accepted = np.array([True])
+    overlay = partial(
+        _draw_hmc,
+        trajectories=path[None],
+        accepted=accepted,
+        probabilities=np.array([0.98]),
+        initial_momenta=np.array([[0.12, 0.16]]),
+    )
+    for frame in frames[1:7]:
+        figure = plot_transition_frame(
+            layout, states, frame, overlay, accepted=accepted
+        )
+        try:
+            ax = figure.axes[0]
+            if frame.phase == "momentum":
+                (arrow,) = ax.texts
+                np.testing.assert_allclose(arrow.xy, path[0] + [0.1296, 0.1728])
+                np.testing.assert_array_equal(arrow.xyann, path[0])
+                assert arrow.arrow_patch.get_edgecolor() == to_rgba("#7859A6")
+                assert np.isclose(arrow.arrow_patch.get_mutation_scale(), 2.16)
+                assert not ax.lines
+            else:
+                count = frame.leapfrog_steps if frame.phase == "leapfrog" else 8
+                (trajectory,) = [
+                    line for line in ax.lines if line.get_linestyle() == "-"
+                ]
+                np.testing.assert_array_equal(
+                    trajectory.get_xydata(), path[: count + 1]
+                )
+                assert trajectory.get_linewidth() == 1.2
+                assert not ax.texts
+                if frame.phase == "decision":
+                    assert isinstance(ax.lines[0].get_marker(), MarkerPath)
+                    assert ax.lines[0].get_markeredgecolor() == trajectory.get_color()
+        finally:
+            plt.close(figure)
+
+
 def test_hmc_rejected_path_and_nuts_discarded_subtree_have_distinct_markers():
     layout = _layout(marginals=False)
     states = np.array([[0, 1], [0, 1]])
@@ -302,6 +386,7 @@ def test_hmc_rejected_path_and_nuts_discarded_subtree_have_distinct_markers():
             trajectories=path[None],
             accepted=accepted,
             probabilities=np.array([0.1]),
+            initial_momenta=np.array([[1.0, 0.0]]),
         ),
         accepted=accepted,
     )
@@ -316,6 +401,12 @@ def test_hmc_rejected_path_and_nuts_discarded_subtree_have_distinct_markers():
         ),
     )
     try:
+        for figure in (hmc, nuts):
+            assert all(
+                collection.get_facecolors().size
+                for collection in figure.axes[0].collections
+                if isinstance(collection, PathCollection)
+            )
         cross, trajectory = hmc.axes[0].lines
         assert cross.get_marker() == "x"
         np.testing.assert_array_equal(cross.get_xydata()[0], path[-1])

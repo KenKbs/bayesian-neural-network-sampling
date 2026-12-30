@@ -44,11 +44,11 @@ uv run sampler-plots all --target all --only frames
 | MH | Proposal scale, gray candidate, then the decision and acceptance probability. |
 | ULA | A gray drift segment, then a lighter noise segment and an orange landing dot. Both segments clear as the sample joins the history. |
 | MALA | The same gray segments as ULA. The segment to the proposal takes the decision color and ends in a checkmark or cross. |
-| HMC | A partial and then complete leapfrog path, proposal endpoint, and the decision. |
+| HMC | Sampled momentum direction, progressively revealed leapfrog path, proposal endpoint, and the decision. |
 | NUTS | Actual forward and backward doublings, the stop reason, and the selected state. A dashed segment marks an expansion whose candidates were discarded. |
 
 MH, ULA, MALA, and HMC detail up to 12 transitions. NUTS details up to six.
-In MH, HMC, and NUTS, the dark ring marks the current position.
+In MH, the dark ring marks the current position.
 Metropolis decisions use a green
 checkmark for acceptance and a red cross for rejection, with matching arrows
 or paths. The histograms update once per completed transition on fixed density
