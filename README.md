@@ -12,9 +12,8 @@ Select a sampler with the first argument. The target defaults to the banana.
 | `uv run sampler-plots all` | All seven samplers on the banana |
 | `uv run sampler-plots all --target all` | All seven samplers on both targets |
 
-Each sampler–target pair produces a path PDF and a coverage figure in
-`outputs/<sampler>_<target>_summary_marginals.pdf`. The samplers listed under
-Animations also produce frame sequences.
+Each sampler–target pair produces a path PDF, a frame sequence, and a coverage
+figure in `outputs/<sampler>_<target>_summary_marginals.pdf`.
 The coverage figure shows
 1,000 post-transition chain states. Blue curves are the target marginals and
 orange histograms count visits, including repeated positions after rejection.
@@ -47,9 +46,17 @@ row zero, the total `gradient_evaluations`, and a `trace` when
 gradients after the single initialization evaluation.
 
 Use `--save-trace` to write `outputs/<sampler>_<target>_trace.npz` with the
-static output. Load it with `numpy.load(path, allow_pickle=False)`. In format
-version 1, each draw's substeps and its following refresh can be replayed using
-these fields.
+static output. To render frames from a saved run, select its sampler and target
+and pass the archive.
+
+```bash
+uv run sampler-plots mclmc --target gaussian --only frames \
+  --replay-trace outputs/mclmc_gaussian_trace.npz
+```
+
+Replay uses the archived draw count and settings. The archive can also be loaded
+with `numpy.load(path, allow_pickle=False)`. Format version 1 includes the
+following fields.
 
 | Fields | Meaning |
 | --- | --- |
@@ -83,8 +90,13 @@ uv run sampler-plots all --target all --only frames
 | MALA | The same gray segments as ULA. The segment to the proposal takes the decision color and ends in a checkmark or cross. |
 | HMC | Sampled momentum direction, progressively revealed leapfrog path, proposal endpoint, and the decision. |
 | NUTS | Sampled momentum, forward and backward trajectory expansion, the stop reason, and the selected sample in orange. At a U-turn, gray dots mark the two tested endpoints, a dotted line joins them, and purple arrows show the integration directions (`-p_minus` and `p_plus`). Dashed trajectory segments mark discarded subtrees. |
+| MCHMC | Five Minimal Norm substeps, a full momentum bounce when scheduled, and the retained sample in orange. |
+| MCLMC | Five Minimal Norm substeps, the partial momentum refresh with dotted Gaussian noise, and the retained sample in orange. |
 
-MH, ULA, MALA, and HMC detail up to 12 transitions. NUTS details up to six.
+Most sequences detail the first 12 transitions. NUTS details up to six.
+MCHMC also shows the first full bounce if it comes after the detailed prefix.
+In both microcanonical sequences, purple arrows show the updated momentum
+direction and gray segments show the position updates.
 In MH, the dark ring marks the current position.
 Metropolis decisions use a green
 checkmark for acceptance and a red cross for rejection, with matching arrows

@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
+from zipfile import BadZipFile
 
 import jax
 import jax.numpy as jnp
@@ -18,6 +19,7 @@ import typer
 from sampling_based_inference import demos
 from sampling_based_inference.animation import export_mh_frames, write_final_slide
 from sampling_based_inference.samplers.hamiltonian import run_hmc, run_hmc_with_trace
+from sampling_based_inference.samplers.integrators import MINIMAL_NORM_SUBSTEPS
 from sampling_based_inference.samplers.langevin import (
     run_adjusted_langevin,
     run_unadjusted_langevin,
@@ -28,6 +30,8 @@ from sampling_based_inference.samplers.microcanonical import (
     DEFAULT_DECOHERENCE_LENGTH,
     DEFAULT_STEP_SIZE,
     MicrocanonicalResult,
+    MicrocanonicalTrace,
+    MomentumRefresh,
     run_mchmc,
     run_mclmc,
 )
@@ -39,6 +43,7 @@ from sampling_based_inference.transition_animation import (
     FrameLayout,
     export_hmc_frames,
     export_langevin_frames,
+    export_microcanonical_frames,
     export_nuts_frames,
 )
 from sampling_based_inference.visualization import evaluate_target_grid
@@ -78,6 +83,7 @@ _SLIDE_TITLES = {
 }
 _MICROCANONICAL = (Sampler.MCHMC, Sampler.MCLMC)
 _COVERAGE_SEED = 42
+_TRACE_FORMAT_VERSION = 1
 
 
 def _microcanonical_runners(
@@ -89,12 +95,6 @@ def _microcanonical_runners(
     save_trace: bool,
 ):
     selected = _MICROCANONICAL if sampler == Sampler.ALL else (sampler,)
-    if only == Output.FRAMES:
-        if sampler in _MICROCANONICAL:
-            raise typer.BadParameter(
-                f"Use static or all with {sampler}.", param_hint="--only"
-            )
-        selected = ()
     mchmc_selected = Sampler.MCHMC in selected
     mclmc_selected = Sampler.MCLMC in selected
     any_microcanonical = mchmc_selected or mclmc_selected
@@ -102,11 +102,11 @@ def _microcanonical_runners(
         (step_size is not None, any_microcanonical, "--microcanonical-step-size"),
         (bounce_interval is not None, mchmc_selected, "--bounce-interval"),
         (decoherence_length is not None, mclmc_selected, "--decoherence-length"),
-        (save_trace, any_microcanonical, "--save-trace"),
+        (save_trace, any_microcanonical and only != Output.FRAMES, "--save-trace"),
     ):
         if supplied and not applicable:
             raise typer.BadParameter(
-                "Select a sampler and static output that use this option.",
+                "Select a sampler and output that use this option.",
                 param_hint=flag,
             )
     for value, flag in (
@@ -161,7 +161,7 @@ def _write_microcanonical_trace(
         raise ValueError("A recorded chain is required to save a trace.")
     np.savez_compressed(
         destination,
-        format_version=1,
+        format_version=_TRACE_FORMAT_VERSION,
         sampler=str(sampler),
         target=str(target),
         seed=_COVERAGE_SEED,
@@ -173,19 +173,100 @@ def _write_microcanonical_trace(
     )
 
 
+def _read_microcanonical_trace(
+    path: Path, sampler: Sampler, target: Target
+) -> tuple[MicrocanonicalResult, str]:
+    if path.suffix.lower() != ".npz":
+        raise typer.BadParameter(
+            "Select a saved .npz trace.", param_hint="--replay-trace"
+        )
+    try:
+        with np.load(path, allow_pickle=False) as archive:
+            if archive["format_version"].item() != _TRACE_FORMAT_VERSION:
+                raise ValueError("Unsupported trace format version.")
+            if (archive["sampler"].item(), archive["target"].item()) != (
+                sampler,
+                target,
+            ):
+                raise ValueError("The sampler and target must match the saved trace.")
+            positions = archive["positions"]
+            gradients = int(archive["total_gradient_evaluations"].item())
+            summary_digest = str(archive["summary_sha256"].item())
+            fields = {name: archive[name] for name in MicrocanonicalTrace._fields}
+            substep_types = tuple(fields.pop("substep_types").tolist())
+            trace = MicrocanonicalTrace(substep_types=substep_types, **fields)
+    except (BadZipFile, EOFError, KeyError, OSError, TypeError, ValueError) as error:
+        raise typer.BadParameter(
+            f"Could not load {path.name}. {error}", param_hint="--replay-trace"
+        ) from error
+
+    draws = len(positions) - 1 if positions.ndim == 2 else 0
+    checkpoints = len(MINIMAL_NORM_SUBSTEPS) + 1
+    expected_shapes = (
+        (positions, (draws + 1, 2)),
+        (trace.substep_positions, (draws, checkpoints, 2)),
+        (trace.substep_directions, (draws, checkpoints, 2)),
+        (trace.final_directions, (draws, 2)),
+        (trace.refresh_types, (draws,)),
+        (trace.refresh_noise, (draws, 2)),
+        (trace.refresh_direction_scale, ()),
+        (trace.refresh_noise_scale, ()),
+    )
+    if (
+        draws < 1
+        or trace.substep_types != MINIMAL_NORM_SUBSTEPS
+        or any(array.shape != shape for array, shape in expected_shapes)
+        or any(
+            array.dtype.kind not in "iuf" or not np.isfinite(array).all()
+            for array, _ in expected_shapes
+        )
+        or not np.isin(trace.refresh_types, tuple(MomentumRefresh)).all()
+        or not np.array_equal(trace.substep_positions[:, 0], positions[:-1])
+        or not np.array_equal(trace.substep_positions[:, -1], positions[1:])
+    ):
+        raise typer.BadParameter(
+            "The trace does not contain a complete two-dimensional run.",
+            param_hint="--replay-trace",
+        )
+    return MicrocanonicalResult(positions, trace, gradients), summary_digest
+
+
 def run_plots(
     sampler: Sampler,
     target: Target,
     output_dir: Path,
     *,
     only: Output = Output.ALL,
-    draws: int = 1000,
+    draws: int | None = None,
     frame_marginals: bool = True,
     microcanonical_step_size: float | None = None,
     bounce_interval: int | None = None,
     decoherence_length: float | None = None,
     save_trace: bool = False,
+    replay_trace: Path | None = None,
 ) -> None:
+    replayed, replayed_summary_digest = None, None
+    if replay_trace is not None:
+        if sampler not in _MICROCANONICAL or target == Target.ALL:
+            raise typer.BadParameter(
+                "Select one microcanonical sampler and one target.",
+                param_hint="--replay-trace",
+            )
+        if save_trace or any(
+            option is not None
+            for option in (
+                draws,
+                microcanonical_step_size,
+                bounce_interval,
+                decoherence_length,
+            )
+        ):
+            raise typer.BadParameter(
+                "Replay uses the saved draws and settings.", param_hint="--replay-trace"
+            )
+        replayed, replayed_summary_digest = _read_microcanonical_trace(
+            replay_trace, sampler, target
+        )
     microcanonical = _microcanonical_runners(
         sampler,
         only,
@@ -252,12 +333,12 @@ def run_plots(
         suffix = "_banana" if banana else ""
         for method in methods:
             is_microcanonical = method in microcanonical
-            animate = only != Output.STATIC and not is_microcanonical
+            animate = only != Output.STATIC
             path = output_dir / f"{method}{suffix}_path.pdf"
             recording = {}
             if is_microcanonical:
                 sample, settings = microcanonical[method]
-                recording = {"record_trajectories": save_trace}
+                recording = {"record_trajectories": animate or save_trace}
             else:
                 run_path_demo, sample, settings = runners[method]
                 if only != Output.FRAMES:
@@ -276,14 +357,16 @@ def run_plots(
                 elif animate and method == Sampler.NUTS:
                     sample = run_nuts_with_trace
                     recording = {"trace_steps": NUTS_DETAILED_STEPS}
-            chain = sample(
-                initial_theta=summary_start,
-                log_prob=summary_log_prob,
-                num_steps=draws,
-                rng_key=jax.random.key(_COVERAGE_SEED),
-                **settings,
-                **recording,
-            )
+            chain = replayed
+            if chain is None:
+                chain = sample(
+                    initial_theta=summary_start,
+                    log_prob=summary_log_prob,
+                    num_steps=1000 if draws is None else draws,
+                    rng_key=jax.random.key(_COVERAGE_SEED),
+                    **settings,
+                    **recording,
+                )
             # ULA returns positions directly. Other samplers return them first.
             positions = chain if method == Sampler.ULA else chain[0]
             label = "Random-walk MH" if banana and method == Sampler.MH else method.name
@@ -299,7 +382,7 @@ def run_plots(
                     accepted.size,
                 )
             slide_title = _SLIDE_TITLES[method]
-            if is_microcanonical:
+            if is_microcanonical and only != Output.FRAMES:
                 demos.save_chain_path(
                     log_prob,
                     positions[:101],
@@ -342,6 +425,10 @@ def run_plots(
                     export_hmc_frames(
                         layout, *chain, output_dir=frame_dir, slide_title=slide_title
                     )
+                elif is_microcanonical:
+                    export_microcanonical_frames(
+                        layout, chain, output_dir=frame_dir, slide_title=slide_title
+                    )
                 else:
                     export_nuts_frames(
                         layout, chain, output_dir=frame_dir, slide_title=slide_title
@@ -361,6 +448,13 @@ def run_plots(
                 if banana and method == Sampler.MH:
                     summaries.append((directory / "mh_banana_summary.pdf", False))
                 for summary, show_marginals in summaries:
+                    if (
+                        replayed_summary_digest is not None
+                        and summary.is_file()
+                        and hashlib.sha256(summary.read_bytes()).hexdigest()
+                        == replayed_summary_digest
+                    ):
+                        continue
                     demos.save_coverage_summary(
                         grid,
                         positions,
@@ -402,9 +496,9 @@ def generate(
         Output, typer.Option(help="Select static PDFs, animation frames, or both.")
     ] = Output.ALL,
     draws: Annotated[
-        int,
-        typer.Option(min=1, help="Transitions for coverage summaries and animations."),
-    ] = 1000,
+        int | None,
+        typer.Option(min=1, help="Transitions to sample (default 1000)."),
+    ] = None,
     frame_marginals: Annotated[
         bool,
         typer.Option(
@@ -424,6 +518,14 @@ def generate(
     save_trace: Annotated[
         bool, typer.Option(help="Save a microcanonical trace beside its coverage PDF.")
     ] = False,
+    replay_trace: Annotated[
+        Path | None,
+        typer.Option(
+            exists=True,
+            dir_okay=False,
+            help="Use the saved draws and settings from a microcanonical trace.",
+        ),
+    ] = None,
 ) -> None:
     """Generate the selected sampler figures in outputs/."""
     run_plots(
@@ -437,4 +539,5 @@ def generate(
         bounce_interval=bounce_interval,
         decoherence_length=decoherence_length,
         save_trace=save_trace,
+        replay_trace=replay_trace,
     )

@@ -11,14 +11,15 @@ from sampling_based_inference.samplers.nuts import NUTSTraceResult
 
 
 def test_sampler_and_target_selection(monkeypatch):
-    frame_samplers = ("mh", "ula", "mala", "hmc", "nuts")
-    samplers = (*frame_samplers, "mchmc", "mclmc")
+    path_demos = ("mh", "ula", "mala", "hmc", "nuts")
+    samplers = (*path_demos, "mchmc", "mclmc")
     positions = np.zeros((1001, 2))
     grid = object()
     outputs = []
     sampled = []
     recording = []
     momenta = object()
+    microcanonical_trace = object()
 
     def record_demo(*args, output_path, **kwargs):
         assert kwargs["num_steps"] == 100
@@ -33,13 +34,13 @@ def test_sampler_and_target_selection(monkeypatch):
             if name == "ula":
                 return positions
             if name in ("mchmc", "mclmc"):
-                assert kwargs["record_trajectories"] is False
                 assert kwargs["step_size"] == 0.1
                 if name == "mchmc":
                     assert kwargs["bounce_interval"] == 10
                 else:
                     assert kwargs["decoherence_length"] == 1.0
-                return MicrocanonicalResult(positions, None, 2 * num_steps + 1)
+                trace = microcanonical_trace if kwargs["record_trajectories"] else None
+                return MicrocanonicalResult(positions, trace, 2 * num_steps + 1)
             if name == "hmc":
                 recording.append(with_trace)
                 result = positions, np.ones(num_steps, dtype=bool), None, None
@@ -72,7 +73,8 @@ def test_sampler_and_target_selection(monkeypatch):
     def record_transition_frames(layout, *chain, output_dir, slide_title, **kwargs):
         assert layout.grid is grid and slide_title
         method, target = output_dir.parent.name, output_dir.name
-        states = chain[0].positions if method == "nuts" else chain[0]
+        traced_methods = ("nuts", "mchmc", "mclmc")
+        states = chain[0].positions if method in traced_methods else chain[0]
         assert states is positions
         assert layout.show_marginals == ("--no-frame-marginals" not in arguments)
         expected_fraction = (
@@ -87,9 +89,11 @@ def test_sampler_and_target_selection(monkeypatch):
                 assert adjustment is None
         if method == "hmc":
             assert chain[-1] is momenta
+        if method in ("mchmc", "mclmc"):
+            assert chain[0].trace is microcanonical_trace
         outputs.append(f"frames-{method}-{target}")
 
-    for animation in ("langevin", "hmc", "nuts"):
+    for animation in ("langevin", "hmc", "nuts", "microcanonical"):
         monkeypatch.setattr(cli, f"export_{animation}_frames", record_transition_frames)
 
     def record_summary(
@@ -116,7 +120,7 @@ def test_sampler_and_target_selection(monkeypatch):
         assert np.shares_memory(states, positions)
         outputs.append(output_path.name)
 
-    for name in frame_samplers:
+    for name in path_demos:
         monkeypatch.setattr(cli.demos, f"run_{name}_demo", record_demo)
     monkeypatch.setattr(cli.demos, "save_chain_path", record_chain_path)
     for name, function in zip(
@@ -164,7 +168,7 @@ def test_sampler_and_target_selection(monkeypatch):
                         expected.append(f"{name}_{target}_final_slide.tex")
                     elif target == "banana":
                         expected.append("mh_banana_summary.pdf")
-                if only != "static" and name in frame_samplers:
+                if only != "static":
                     expected.append(f"frames-{name}-{target}")
                 start = (-2, -0.5) if target == "banana" else (-2, -2)
                 expected_runs.append((name, start))
@@ -179,7 +183,7 @@ def test_sampler_and_target_selection(monkeypatch):
     check(["mh"], ["banana"], "mh", "--target", "banana")
     check(samplers, ["banana"], "all")
     check(samplers, ["banana", "gaussian"], "all", "--target", "all")
-    check(frame_samplers, ["banana"], "all", only="frames")
+    check(samplers, ["banana"], "all", only="frames")
     check(samplers, ["gaussian"], "all", "--target", "gaussian", only="static")
     check(["ula"], ["banana"], "ula", "--no-frame-marginals", only="frames")
 
@@ -207,6 +211,7 @@ def test_microcanonical_trace_archive_matches_coverage_run(
     runs = []
     coverage_inputs = []
     path_inputs = []
+    frames_inputs = []
     monkeypatch.chdir(tmp_path)
 
     def record_run(**kwargs):
@@ -227,12 +232,15 @@ def test_microcanonical_trace_archive_matches_coverage_run(
     monkeypatch.setattr(cli, "evaluate_target_grid", lambda *_: object())
     monkeypatch.setattr(cli.demos, "save_chain_path", record_path)
     monkeypatch.setattr(cli.demos, "save_coverage_summary", record_summary)
+    monkeypatch.setattr(
+        cli,
+        "export_microcanonical_frames",
+        lambda layout, result, **kwargs: frames_inputs.append(result),
+    )
     arguments = [
         name,
         "--target",
         "gaussian",
-        "--only",
-        "static",
         "--draws",
         "4",
         "--microcanonical-step-size",
@@ -242,7 +250,7 @@ def test_microcanonical_trace_archive_matches_coverage_run(
     ]
     runner = CliRunner()
     archive_path = tmp_path / "outputs" / f"{name}_gaussian_trace.npz"
-    ordinary = runner.invoke(cli.app, arguments)
+    ordinary = runner.invoke(cli.app, [*arguments, "--only", "static"])
     assert ordinary.exit_code == 0, ordinary.output
     assert len(runs) == 1 and runs[0].trace is None
     assert not archive_path.exists()
@@ -250,6 +258,7 @@ def test_microcanonical_trace_archive_matches_coverage_run(
     recorded = runner.invoke(cli.app, [*arguments, "--save-trace"])
     assert recorded.exit_code == 0, recorded.output
     assert len(runs) == 2 and runs[-1].trace is not None
+    assert len(frames_inputs) == 1 and frames_inputs[0] is runs[-1]
     assert coverage_inputs[-1] is runs[-1].positions
     np.testing.assert_array_equal(path_inputs[-1], coverage_inputs[-1])
     np.testing.assert_array_equal(runs[0].positions, runs[-1].positions)
@@ -274,11 +283,39 @@ def test_microcanonical_trace_archive_matches_coverage_run(
             archive["energy_errors"], runs[-1].trace.energy_errors
         )
 
+    replay_arguments = [name, "--only", "frames", "--replay-trace", str(archive_path)]
+    wrong_target = runner.invoke(cli.app, replay_arguments)
+    assert wrong_target.exit_code == 2
+    assert "must match the saved trace" in wrong_target.output
+    replay = runner.invoke(cli.app, [*replay_arguments, "--target", "gaussian"])
+    assert replay.exit_code == 0, replay.output
+    assert (
+        len(runs) == len(path_inputs) == len(coverage_inputs) == len(frames_inputs) == 2
+    )
+    np.testing.assert_array_equal(frames_inputs[-1].positions, runs[-1].positions)
+    np.testing.assert_array_equal(
+        frames_inputs[-1].trace.substep_directions, runs[-1].trace.substep_directions
+    )
+    static_replay = runner.invoke(
+        cli.app,
+        [
+            name,
+            "--target",
+            "gaussian",
+            "--only",
+            "static",
+            "--replay-trace",
+            str(archive_path),
+        ],
+    )
+    assert static_replay.exit_code == 0, static_replay.output
+    assert len(coverage_inputs) == len(runs) == 2
+    np.testing.assert_array_equal(path_inputs[-1], runs[-1].positions)
+
 
 @pytest.mark.parametrize(
     ("arguments", "flag"),
     [
-        (["mchmc", "--only", "frames"], "--only"),
         (["mclmc", "--bounce-interval", "3"], "--bounce-interval"),
         (["mchmc", "--decoherence-length", "2"], "--decoherence-length"),
         (["all", "--only", "frames", "--save-trace"], "--save-trace"),
