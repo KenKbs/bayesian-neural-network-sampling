@@ -4,6 +4,7 @@ import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
+import pytest
 from matplotlib.collections import PathCollection
 from matplotlib.colors import to_rgba
 from matplotlib.path import Path as MarkerPath
@@ -16,6 +17,11 @@ from sampling_based_inference.samplers.langevin import (
     run_adjusted_langevin,
 )
 from sampling_based_inference.samplers.metropolis_hastings import MHResult
+from sampling_based_inference.samplers.microcanonical import (
+    MomentumRefresh,
+    run_mchmc,
+    run_mclmc,
+)
 from sampling_based_inference.samplers.nuts import (
     NUTSExpansion,
     run_nuts,
@@ -27,9 +33,11 @@ from sampling_based_inference.transition_animation import (
     TransitionFrame,
     _draw_hmc,
     _draw_mala,
+    _draw_microcanonical,
     _draw_nuts,
     _draw_ula,
     hmc_frames,
+    microcanonical_frames,
     nuts_frames,
     plot_transition_frame,
     transition_frames,
@@ -515,4 +523,106 @@ def test_nuts_reveals_expansions_before_showing_the_stop_and_selected_sample():
         np.testing.assert_array_equal(landing.get_facecolors()[0], to_rgba("#ad481d"))
     finally:
         for figure in (momentum, expansion, stop, selected):
+            plt.close(figure)
+
+
+def test_microcanonical_frames_reach_a_full_bounce_after_the_detailed_prefix():
+    refresh_types = np.full(40, MomentumRefresh.NONE)
+    refresh_types[[19, 39]] = MomentumRefresh.FULL_BOUNCE
+    frames = list(microcanonical_frames(refresh_types))
+    assert [frame.phase for frame in frames[:8]] == [
+        "start",
+        "momentum",
+        "substep",
+        "substep",
+        "substep",
+        "substep",
+        "substep",
+        "selected",
+    ]
+    assert [frame.completed for frame in frames[:8]] == [0, 0, 0, 0, 0, 0, 0, 1]
+    assert [frame.substep for frame in frames[2:7]] == list(range(5))
+    (bounce,) = [frame for frame in frames if frame.phase == "refresh"]
+    assert bounce.step == 20 and bounce.completed == 19
+    assert TransitionFrame("coverage", 19) in frames
+    assert frames[-1] == TransitionFrame("coverage", 40)
+
+
+@pytest.mark.parametrize(
+    ("run", "settings", "label"),
+    [
+        (run_mchmc, {"bounce_interval": 1}, "Full momentum bounce"),
+        (run_mclmc, {}, "Partial momentum refresh"),
+    ],
+)
+def test_microcanonical_frames_replay_substeps_and_refresh_at_the_endpoint(
+    run, settings, label
+):
+    result = run(
+        jnp.array([-2.0, -0.5]),
+        banana_log_prob,
+        1,
+        jax.random.key(42),
+        record_trajectories=True,
+        **settings,
+    )
+    trace = result.trace
+    layout = _layout()
+    states = np.asarray(result.positions)
+    overlay = partial(_draw_microcanonical, trace=trace)
+    frames = list(microcanonical_frames(np.asarray(trace.refresh_types)))
+    assert [frame.completed for frame in frames[-3:]] == [0, 1, 1]
+    momentum, position, refresh, retained, final = [
+        plot_transition_frame(layout, states, frame, overlay)
+        for frame in (frames[2], frames[3], *frames[-3:])
+    ]
+    summary = plot_sampler_summary(
+        layout.grid,
+        states,
+        xlim=layout.xlim,
+        ylim=layout.ylim,
+        marginal_scale_draws=states[1:],
+        x_label_edge_fraction=layout.x_label_edge_fraction,
+    )
+    try:
+        start, end = states
+        previous, current = momentum.axes[0].texts
+        for arrow, direction in zip(
+            (previous, current), trace.substep_directions[0, :2], strict=True
+        ):
+            np.testing.assert_array_equal(arrow.xyann, start)
+            np.testing.assert_allclose(arrow.xy, start + 1.08 * direction)
+
+        (segment,) = position.axes[0].lines
+        np.testing.assert_array_equal(
+            segment.get_xydata(), trace.substep_positions[0, :3]
+        )
+        assert "Position update" in position.texts[0].get_text()
+
+        assert label in refresh.texts[0].get_text()
+        *before, after = refresh.axes[0].texts
+        np.testing.assert_array_equal(before[0].xyann, end)
+        np.testing.assert_array_equal(after.xyann, end)
+        np.testing.assert_allclose(after.xy, end + 1.08 * trace.final_directions[0])
+        if run is run_mclmc:
+            retained_arrow, noise_arrow = before
+            assert noise_arrow.arrow_patch.get_linestyle() == ":"
+            np.testing.assert_allclose(noise_arrow.xyann, retained_arrow.xy)
+            np.testing.assert_allclose(
+                noise_arrow.xy,
+                np.asarray(retained_arrow.xy)
+                + 1.08 * trace.refresh_noise_scale * trace.refresh_noise[0],
+            )
+        landing = retained.axes[0].collections[-1]
+        np.testing.assert_array_equal(landing.get_offsets()[0], end)
+        np.testing.assert_array_equal(landing.get_facecolors()[0], to_rgba("#ad481d"))
+        assert "Sample retained" in retained.texts[0].get_text()
+        assert not final.texts
+        final.canvas.draw()
+        summary.canvas.draw()
+        np.testing.assert_array_equal(
+            final.canvas.buffer_rgba(), summary.canvas.buffer_rgba()
+        )
+    finally:
+        for figure in (momentum, position, refresh, retained, final, summary):
             plt.close(figure)

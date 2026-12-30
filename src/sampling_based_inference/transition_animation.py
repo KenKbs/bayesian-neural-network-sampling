@@ -1,4 +1,4 @@
-"""Animate the transition geometry of Langevin, HMC, and NUTS samplers."""
+"""Animate the geometry of Langevin and Hamiltonian sampler transitions."""
 
 from collections.abc import Callable, Iterable, Iterator
 from functools import partial
@@ -20,8 +20,14 @@ from sampling_based_inference.animation import (
     _plot_decision,
     _plot_step_label,
 )
+from sampling_based_inference.samplers.integrators import MINIMAL_NORM_SUBSTEPS
 from sampling_based_inference.samplers.langevin import langevin_mean
 from sampling_based_inference.samplers.metropolis_hastings import MHResult
+from sampling_based_inference.samplers.microcanonical import (
+    MicrocanonicalResult,
+    MicrocanonicalTrace,
+    MomentumRefresh,
+)
 from sampling_based_inference.samplers.nuts import (
     NUTSExpansion,
     NUTSTraceResult,
@@ -59,6 +65,8 @@ Phase = Literal[
     "endpoint",
     "expansion",
     "stop",
+    "substep",
+    "refresh",
     "selected",
     "coverage",
 ]
@@ -69,6 +77,7 @@ class TransitionFrame(NamedTuple):
     step: int
     expansion: int = 0
     leapfrog_steps: int = 0
+    substep: int = 0
 
     @property
     def completed(self) -> int:
@@ -126,6 +135,33 @@ def hmc_frames(draws: int, integration_steps: int) -> Iterator[TransitionFrame]:
                 yield frame._replace(leapfrog_steps=count)
         else:
             yield frame
+
+
+def microcanonical_frames(refresh_types: np.ndarray) -> Iterator[TransitionFrame]:
+    """Reveal each substep, then show sample coverage from the same run."""
+    draws = len(refresh_types)
+    if draws < 1:
+        raise ValueError("An animation requires at least one transition.")
+    detailed = min(_DETAILED_STEPS, draws)
+    steps = list(range(1, detailed + 1))
+    bounces = np.flatnonzero(refresh_types == MomentumRefresh.FULL_BOUNCE)
+    if bounces.size and bounces[0] >= detailed:
+        steps.append(int(bounces[0]) + 1)
+
+    yield TransitionFrame("start", 0)
+    yield TransitionFrame("momentum", 1)
+    previous = 0
+    for step in steps:
+        if step > previous + 1:
+            yield TransitionFrame("coverage", step - 1)
+        for substep in range(len(MINIMAL_NORM_SUBSTEPS)):
+            yield TransitionFrame("substep", step, substep=substep)
+        if refresh_types[step - 1] != MomentumRefresh.NONE:
+            yield TransitionFrame("refresh", step)
+        yield TransitionFrame("selected", step)
+        previous = step
+    for completed in _coverage_steps(draws, steps[-1]):
+        yield TransitionFrame("coverage", completed)
 
 
 def plot_transition_frame(
@@ -305,6 +341,8 @@ def _plot_momentum_arrow(
     momentum: np.ndarray,
     *,
     scale: float = _MOMENTUM_SCALE,
+    color: str = _MOMENTUM,
+    linestyle: str = "-",
 ) -> None:
     displacement = scale * momentum
     length = np.linalg.norm(displacement)
@@ -315,7 +353,8 @@ def _plot_momentum_arrow(
             xytext=origin,
             arrowprops=dict(
                 arrowstyle="->,head_length=0.25,head_width=0.16",
-                color=_MOMENTUM,
+                color=color,
+                linestyle=linestyle,
                 lw=1.1,
                 shrinkA=0,
                 shrinkB=0,
@@ -503,6 +542,90 @@ def export_nuts_frames(
             expansions=expansions,
             initial_momenta=np.asarray(result.initial_momenta),
         ),
+        output_dir,
+        slide_title,
+    )
+
+
+def _draw_microcanonical(
+    ax: Axes, frame: TransitionFrame, trace: MicrocanonicalTrace
+) -> tuple[str, str]:
+    i = frame.step - 1
+    path = trace.substep_positions[i]
+    directions = trace.substep_directions[i]
+    if frame.phase == "momentum":
+        _plot_momentum_arrow(ax, path[0], directions[0])
+        return "Initial momentum direction", _INK
+
+    checkpoint = frame.substep + 1 if frame.phase == "substep" else len(path) - 1
+    current = path[checkpoint]
+    ax.plot(
+        *path[: checkpoint + 1].T,
+        color=_PROPOSED,
+        linewidth=1.2,
+        solid_capstyle="round",
+        zorder=4,
+    )
+    if frame.phase == "selected":
+        ax.scatter(*current, s=18, color=_SAMPLE, linewidths=0, zorder=7)
+        return "Sample retained", _INK
+
+    ax.scatter(*current, s=9, color=_PROPOSED, linewidths=0, zorder=6)
+    if frame.phase == "substep":
+        kind = trace.substep_types[frame.substep]
+        if kind == "momentum":
+            _plot_momentum_arrow(
+                ax, current, directions[checkpoint - 1], color=_LANGEVIN_NOISE
+            )
+        _plot_momentum_arrow(ax, current, directions[checkpoint])
+        return f"{kind.capitalize()} update ({checkpoint}/{len(path) - 1})", _INK
+
+    previous = directions[-1]
+    if trace.refresh_types[i] == MomentumRefresh.PARTIAL_REFRESHMENT:
+        retained = float(trace.refresh_direction_scale) * previous
+        noise = float(trace.refresh_noise_scale) * trace.refresh_noise[i]
+        _plot_momentum_arrow(ax, current, retained, color=_LANGEVIN_NOISE)
+        _plot_momentum_arrow(
+            ax,
+            current + _MOMENTUM_SCALE * retained,
+            noise,
+            color=_LANGEVIN_NOISE,
+            linestyle=":",
+        )
+        label = "Partial momentum refresh"
+    else:
+        _plot_momentum_arrow(ax, current, previous, color=_LANGEVIN_NOISE)
+        label = "Full momentum bounce"
+    _plot_momentum_arrow(ax, current, trace.final_directions[i])
+    return label, _INK
+
+
+def export_microcanonical_frames(
+    layout: FrameLayout,
+    result: MicrocanonicalResult,
+    *,
+    output_dir: Path,
+    slide_title: str,
+) -> None:
+    """Export frames using only the recorded microcanonical run."""
+    trace = result.trace
+    if trace is None:
+        raise ValueError("Microcanonical animation requires a recorded chain.")
+    positions = np.asarray(result.positions)
+    trace = trace._replace(
+        substep_positions=np.asarray(trace.substep_positions),
+        substep_directions=np.asarray(trace.substep_directions),
+        final_directions=np.asarray(trace.final_directions),
+        refresh_types=np.asarray(trace.refresh_types),
+        refresh_noise=np.asarray(trace.refresh_noise),
+        refresh_direction_scale=np.asarray(trace.refresh_direction_scale),
+        refresh_noise_scale=np.asarray(trace.refresh_noise_scale),
+    )
+    _export_transitions(
+        layout,
+        positions,
+        microcanonical_frames(trace.refresh_types),
+        partial(_draw_microcanonical, trace=trace),
         output_dir,
         slide_title,
     )
