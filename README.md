@@ -7,12 +7,14 @@ Select a sampler with the first argument. The target defaults to the banana.
 | --- | --- |
 | `uv run sampler-plots mh` | MH on the banana |
 | `uv run sampler-plots hmc --target gaussian` | HMC on the correlated Gaussian |
+| `uv run sampler-plots mclmc --target gaussian --save-trace` | MCLMC on the correlated Gaussian with a replay trace |
 | `uv run sampler-plots mh --target all` | MH on both targets |
-| `uv run sampler-plots all` | All five samplers on the banana |
-| `uv run sampler-plots all --target all` | All five samplers on both targets |
+| `uv run sampler-plots all` | All seven samplers on the banana |
+| `uv run sampler-plots all --target all` | All seven samplers on both targets |
 
-Each sampler–target pair produces a 100-step path PDF, an animation sequence,
-and a coverage figure in `outputs/<sampler>_<target>_summary_marginals.pdf`.
+Each sampler–target pair produces a path PDF and a coverage figure in
+`outputs/<sampler>_<target>_summary_marginals.pdf`. The samplers listed under
+Animations also produce frame sequences.
 The coverage figure shows
 1,000 post-transition chain states. Blue curves are the target marginals and
 orange histograms count visits, including repeated positions after rejection.
@@ -26,6 +28,41 @@ histogram normalization. The banana MH command also writes its joint-only pilot 
 the same chain.
 
 The original `uv run main.py` entry point runs all samplers on both targets.
+
+## Microcanonical samplers
+
+MCHMC and MCLMC use one Minimal Norm step per draw. MCHMC fully resamples the
+unit direction every ten completed draws by default. MCLMC partially refreshes
+it every draw with a default decoherence length of 1. Both default to a step
+size of 0.1. Use `--microcanonical-step-size`, `--bounce-interval`, and
+`--decoherence-length` to override these settings. The path PDF shows up to
+100 transitions from the same run as the coverage PDF.
+
+`run_mchmc` and `run_mclmc` in `sampling_based_inference.samplers.microcanonical`
+take `initial_theta`, `log_prob`, `num_steps`, and a JAX `rng_key`. The
+corresponding optional keyword arguments are `step_size`, `bounce_interval`,
+and `decoherence_length`. The result contains `positions` with the start in
+row zero, the total `gradient_evaluations`, and a `trace` when
+`record_trajectories=True` and the run has draws. Each draw uses two new
+gradients after the single initialization evaluation.
+
+Use `--save-trace` to write `outputs/<sampler>_<target>_trace.npz` with the
+static output. Load it with `numpy.load(path, allow_pickle=False)`. In format
+version 1, each draw's substeps and its following refresh can be replayed using
+these fields.
+
+| Fields | Meaning |
+| --- | --- |
+| `positions` | The start followed by the exact retained draws used for coverage. |
+| `iterations`, `gradient_evaluations`, `total_gradient_evaluations` | One-based draw numbers, two new gradients per draw, and the total including initialization. |
+| `substep_types`, `substep_sizes` | The five ordered updates and their integration durations. |
+| `substep_positions`, `substep_directions`, `potential_gradients` | Arrays of shape `(draws, 6, d)` with the initial state and each substep endpoint. The gradients are of the negative log density. |
+| `refresh_types`, `refresh_noise`, `final_directions` | Codes 0 for no refresh, 1 for a full bounce, and 2 for a partial refresh. The event occurs at the last checkpoint. The noise is the sampled Gaussian vector, and the final direction includes the refresh. |
+| `refresh_direction_scale`, `refresh_noise_scale` | Multipliers for the last checkpoint's direction and the Gaussian vector in the update before normalization. |
+| `log_denominators`, `energy_errors` | Three raw `log D` terms per draw in momentum-update order, and the signed microcanonical energy error before the refresh. |
+
+The archive also contains the sampler, target, seed, effective settings, and
+`summary_sha256` for identifying the paired coverage PDF.
 
 ## Animations
 
@@ -79,7 +116,7 @@ cd ../../..
 pdflatex -halt-on-error nuts_banana_final_slide.tex
 ```
 
-ULA, MALA, HMC, and NUTS each write `<sampler>_<target>_final_slide.tex` next
+ULA, MALA, HMC, NUTS, MCHMC, and MCLMC each write `<sampler>_<target>_final_slide.tex` next
 to the summary PDF in `outputs/`. It embeds the vector figure with the same
 slide heading as the animation.
 

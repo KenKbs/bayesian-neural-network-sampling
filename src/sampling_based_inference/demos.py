@@ -96,9 +96,13 @@ def run_ula_demo(
     )
     logger.info(f"ULA recorded {positions.shape[0]} positions including the start.")
 
-    figure = plot_sampler_path(log_prob, positions, xlim=axis_limits, ylim=axis_limits)
-    figure.suptitle("Unadjusted Langevin algorithm (ULA)")
-    _save_demo(figure, output_path)
+    save_chain_path(
+        log_prob,
+        positions,
+        title="Unadjusted Langevin algorithm (ULA)",
+        axis_limits=axis_limits,
+        output_path=output_path,
+    )
 
 
 def run_mala_demo(
@@ -223,6 +227,20 @@ def run_nuts_demo(
             selected_position=positions[trajectory_index + 1],
         )
     figure.suptitle("No-U-Turn Sampler (NUTS)")
+    _save_demo(figure, output_path)
+
+
+def save_chain_path(
+    log_prob: Callable[[jax.Array], jax.Array],
+    positions: jax.Array,
+    *,
+    title: str,
+    axis_limits: tuple[float, float],
+    output_path: Path,
+) -> None:
+    """Save a path figure from an existing chain."""
+    figure = plot_sampler_path(log_prob, positions, xlim=axis_limits, ylim=axis_limits)
+    figure.suptitle(title)
     _save_demo(figure, output_path)
 
 

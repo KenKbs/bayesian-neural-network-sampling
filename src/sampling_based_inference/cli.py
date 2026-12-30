@@ -1,9 +1,13 @@
 """Generate presentation figures for one sampler or the full collection."""
 
+import hashlib
 import logging
+import math
+from contextlib import nullcontext
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated
 
 import jax
@@ -19,6 +23,14 @@ from sampling_based_inference.samplers.langevin import (
     run_unadjusted_langevin,
 )
 from sampling_based_inference.samplers.metropolis_hastings import run_mh
+from sampling_based_inference.samplers.microcanonical import (
+    DEFAULT_BOUNCE_INTERVAL,
+    DEFAULT_DECOHERENCE_LENGTH,
+    DEFAULT_STEP_SIZE,
+    MicrocanonicalResult,
+    run_mchmc,
+    run_mclmc,
+)
 from sampling_based_inference.samplers.nuts import run_nuts, run_nuts_with_trace
 from sampling_based_inference.targets.banana import banana_log_prob
 from sampling_based_inference.targets.gaussian_mixture import gaussian_mixture_log_prob
@@ -38,6 +50,8 @@ class Sampler(StrEnum):
     MALA = "mala"
     HMC = "hmc"
     NUTS = "nuts"
+    MCHMC = "mchmc"
+    MCLMC = "mclmc"
     ALL = "all"
 
 
@@ -59,7 +73,104 @@ _SLIDE_TITLES = {
     Sampler.MALA: "Metropolis-adjusted Langevin algorithm",
     Sampler.HMC: "Hamiltonian Monte Carlo",
     Sampler.NUTS: "The No-U-Turn Sampler",
+    Sampler.MCHMC: "Microcanonical Hamiltonian Monte Carlo",
+    Sampler.MCLMC: "Microcanonical Langevin Monte Carlo",
 }
+_MICROCANONICAL = (Sampler.MCHMC, Sampler.MCLMC)
+_COVERAGE_SEED = 42
+
+
+def _microcanonical_runners(
+    sampler: Sampler,
+    only: Output,
+    step_size: float | None,
+    bounce_interval: int | None,
+    decoherence_length: float | None,
+    save_trace: bool,
+):
+    selected = _MICROCANONICAL if sampler == Sampler.ALL else (sampler,)
+    if only == Output.FRAMES:
+        if sampler in _MICROCANONICAL:
+            raise typer.BadParameter(
+                f"Use static or all with {sampler}.", param_hint="--only"
+            )
+        selected = ()
+    mchmc_selected = Sampler.MCHMC in selected
+    mclmc_selected = Sampler.MCLMC in selected
+    any_microcanonical = mchmc_selected or mclmc_selected
+    for supplied, applicable, flag in (
+        (step_size is not None, any_microcanonical, "--microcanonical-step-size"),
+        (bounce_interval is not None, mchmc_selected, "--bounce-interval"),
+        (decoherence_length is not None, mclmc_selected, "--decoherence-length"),
+        (save_trace, any_microcanonical, "--save-trace"),
+    ):
+        if supplied and not applicable:
+            raise typer.BadParameter(
+                "Select a sampler and static output that use this option.",
+                param_hint=flag,
+            )
+    for value, flag in (
+        (step_size, "--microcanonical-step-size"),
+        (decoherence_length, "--decoherence-length"),
+    ):
+        if value is not None and (not math.isfinite(value) or value <= 0.0):
+            raise typer.BadParameter("Use a positive finite value.", param_hint=flag)
+    if bounce_interval is not None and bounce_interval < 1:
+        raise typer.BadParameter(
+            "Use a positive integer.", param_hint="--bounce-interval"
+        )
+
+    runners = {}
+    step_size = DEFAULT_STEP_SIZE if step_size is None else step_size
+    if mchmc_selected:
+        runners[Sampler.MCHMC] = (
+            run_mchmc,
+            {
+                "step_size": step_size,
+                "bounce_interval": (
+                    DEFAULT_BOUNCE_INTERVAL
+                    if bounce_interval is None
+                    else bounce_interval
+                ),
+            },
+        )
+    if mclmc_selected:
+        runners[Sampler.MCLMC] = (
+            run_mclmc,
+            {
+                "step_size": step_size,
+                "decoherence_length": (
+                    DEFAULT_DECOHERENCE_LENGTH
+                    if decoherence_length is None
+                    else decoherence_length
+                ),
+            },
+        )
+    return runners
+
+
+def _write_microcanonical_trace(
+    destination: Path,
+    summary: Path,
+    result: MicrocanonicalResult,
+    sampler: Sampler,
+    target: Target,
+    settings: dict[str, float | int],
+) -> None:
+    if result.trace is None:
+        raise ValueError("A recorded chain is required to save a trace.")
+    np.savez_compressed(
+        destination,
+        format_version=1,
+        sampler=str(sampler),
+        target=str(target),
+        seed=_COVERAGE_SEED,
+        summary_sha256=hashlib.sha256(summary.read_bytes()).hexdigest(),
+        positions=result.positions,
+        total_gradient_evaluations=result.gradient_evaluations,
+        **settings,
+        **result.trace._asdict(),
+    )
 
 
 def run_plots(
@@ -70,8 +181,19 @@ def run_plots(
     only: Output = Output.ALL,
     draws: int = 1000,
     frame_marginals: bool = True,
+    microcanonical_step_size: float | None = None,
+    bounce_interval: int | None = None,
+    decoherence_length: float | None = None,
+    save_trace: bool = False,
 ) -> None:
-    animate = only != Output.STATIC
+    microcanonical = _microcanonical_runners(
+        sampler,
+        only,
+        microcanonical_step_size,
+        bounce_interval,
+        decoherence_length,
+        save_trace,
+    )
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     targets = (Target.BANANA, Target.GAUSSIAN) if target == Target.ALL else (target,)
     for current in targets:
@@ -126,32 +248,39 @@ def run_plots(
                 {"step_size": 0.1, "max_tree_depth": 6},
             ),
         }
-        methods = runners if sampler == Sampler.ALL else (sampler,)
+        methods = (*runners, *microcanonical) if sampler == Sampler.ALL else (sampler,)
         suffix = "_banana" if banana else ""
         for method in methods:
-            run_path_demo, sample, settings = runners[method]
-            if only != Output.FRAMES:
-                run_path_demo(
-                    log_prob,
-                    start,
-                    num_steps=100,
-                    **settings,
-                    axis_limits=(-7.0, 6.0)
-                    if banana and method == Sampler.NUTS
-                    else limits,
-                    output_path=output_dir / f"{method}{suffix}_path.pdf",
-                )
+            is_microcanonical = method in microcanonical
+            animate = only != Output.STATIC and not is_microcanonical
+            path = output_dir / f"{method}{suffix}_path.pdf"
             recording = {}
-            if animate and method == Sampler.HMC:
-                sample = run_hmc_with_trace
-            elif animate and method == Sampler.NUTS:
-                sample = run_nuts_with_trace
-                recording = {"trace_steps": NUTS_DETAILED_STEPS}
+            if is_microcanonical:
+                sample, settings = microcanonical[method]
+                recording = {"record_trajectories": save_trace}
+            else:
+                run_path_demo, sample, settings = runners[method]
+                if only != Output.FRAMES:
+                    run_path_demo(
+                        log_prob,
+                        start,
+                        num_steps=100,
+                        **settings,
+                        axis_limits=(-7.0, 6.0)
+                        if banana and method == Sampler.NUTS
+                        else limits,
+                        output_path=path,
+                    )
+                if animate and method == Sampler.HMC:
+                    sample = run_hmc_with_trace
+                elif animate and method == Sampler.NUTS:
+                    sample = run_nuts_with_trace
+                    recording = {"trace_steps": NUTS_DETAILED_STEPS}
             chain = sample(
                 initial_theta=summary_start,
                 log_prob=summary_log_prob,
                 num_steps=draws,
-                rng_key=jax.random.key(42),
+                rng_key=jax.random.key(_COVERAGE_SEED),
                 **settings,
                 **recording,
             )
@@ -170,6 +299,14 @@ def run_plots(
                     accepted.size,
                 )
             slide_title = _SLIDE_TITLES[method]
+            if is_microcanonical:
+                demos.save_chain_path(
+                    log_prob,
+                    positions[:101],
+                    title=slide_title,
+                    axis_limits=limits,
+                    output_path=path,
+                )
             if animate:
                 frame_dir = output_dir / "animations" / method / current
                 layout = FrameLayout(
@@ -211,29 +348,44 @@ def run_plots(
                     )
             if only == Output.FRAMES:
                 continue
-            summaries = [(f"{method}_{current}_summary_marginals.pdf", True)]
-            if banana and method == Sampler.MH:
-                summaries.append(("mh_banana_summary.pdf", False))
-            for filename, show_marginals in summaries:
-                summary = output_dir / filename
-                demos.save_coverage_summary(
-                    grid,
-                    positions,
-                    axis_limits=coverage_xlim,
-                    title=title if method == Sampler.MH else None,
-                    output_path=summary,
-                    show_marginals=show_marginals,
-                    ylim=coverage_ylim,
-                    x_label_edge_fraction=(
-                        x_label_edge_fraction if show_marginals else None
-                    ),
-                    fixed_marginals=method != Sampler.MH,
-                )
+            archive_requested = is_microcanonical and save_trace
+            staging = (
+                TemporaryDirectory(dir=output_dir)
+                if archive_requested
+                else nullcontext(output_dir)
+            )
+            with staging as directory:
+                directory = Path(directory)
+                coverage = directory / f"{method}_{current}_summary_marginals.pdf"
+                summaries = [(coverage, True)]
+                if banana and method == Sampler.MH:
+                    summaries.append((directory / "mh_banana_summary.pdf", False))
+                for summary, show_marginals in summaries:
+                    demos.save_coverage_summary(
+                        grid,
+                        positions,
+                        axis_limits=coverage_xlim,
+                        title=title if method == Sampler.MH else None,
+                        output_path=summary,
+                        show_marginals=show_marginals,
+                        ylim=coverage_ylim,
+                        x_label_edge_fraction=(
+                            x_label_edge_fraction if show_marginals else None
+                        ),
+                        fixed_marginals=method != Sampler.MH,
+                    )
+                slide = directory / f"{method}_{current}_final_slide.tex"
                 if method != Sampler.MH:
-                    write_final_slide(
-                        summary,
-                        output_dir / f"{method}_{current}_final_slide.tex",
-                        slide_title,
+                    write_final_slide(coverage, slide, slide_title)
+                if archive_requested:
+                    archive = directory / f"{method}_{current}_trace.npz"
+                    _write_microcanonical_trace(
+                        archive, coverage, chain, method, current, settings
+                    )
+                    for artifact in (coverage, slide, archive):
+                        artifact.replace(output_dir / artifact.name)
+                    logging.getLogger(__name__).info(
+                        "Saved %s", output_dir / archive.name
                     )
 
 
@@ -242,7 +394,7 @@ app = typer.Typer(add_completion=False)
 
 @app.command(no_args_is_help=True)
 def generate(
-    sampler: Annotated[Sampler, typer.Argument(help="Sampler to plot, or all five.")],
+    sampler: Annotated[Sampler, typer.Argument(help="Sampler to plot, or all.")],
     target: Annotated[
         Target, typer.Option(help="Target distribution, or both.")
     ] = Target.BANANA,
@@ -260,6 +412,18 @@ def generate(
             help="Display marginal histograms in animation frames.",
         ),
     ] = True,
+    microcanonical_step_size: Annotated[
+        float | None, typer.Option(help="Step size for MCHMC and MCLMC.")
+    ] = None,
+    bounce_interval: Annotated[
+        int | None, typer.Option(min=1, help="Draws between MCHMC direction refreshes.")
+    ] = None,
+    decoherence_length: Annotated[
+        float | None, typer.Option(help="Momentum decoherence length for MCLMC.")
+    ] = None,
+    save_trace: Annotated[
+        bool, typer.Option(help="Save a microcanonical trace beside its coverage PDF.")
+    ] = False,
 ) -> None:
     """Generate the selected sampler figures in outputs/."""
     run_plots(
@@ -269,4 +433,8 @@ def generate(
         only=only,
         draws=draws,
         frame_marginals=frame_marginals,
+        microcanonical_step_size=microcanonical_step_size,
+        bounce_interval=bounce_interval,
+        decoherence_length=decoherence_length,
+        save_trace=save_trace,
     )

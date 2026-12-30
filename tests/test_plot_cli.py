@@ -1,14 +1,19 @@
+import hashlib
+
 import numpy as np
+import pytest
 from typer.testing import CliRunner
 
 from sampling_based_inference import cli
 from sampling_based_inference.samplers.metropolis_hastings import MHResult
+from sampling_based_inference.samplers.microcanonical import MicrocanonicalResult
 from sampling_based_inference.samplers.nuts import NUTSTraceResult
 
 
 def test_sampler_and_target_selection(monkeypatch):
-    samplers = ("mh", "ula", "mala", "hmc", "nuts")
-    positions = object()
+    frame_samplers = ("mh", "ula", "mala", "hmc", "nuts")
+    samplers = (*frame_samplers, "mchmc", "mclmc")
+    positions = np.zeros((1001, 2))
     grid = object()
     outputs = []
     sampled = []
@@ -27,6 +32,14 @@ def test_sampler_and_target_selection(monkeypatch):
                 return MHResult(positions, np.ones(num_steps, dtype=bool), None, None)
             if name == "ula":
                 return positions
+            if name in ("mchmc", "mclmc"):
+                assert kwargs["record_trajectories"] is False
+                assert kwargs["step_size"] == 0.1
+                if name == "mchmc":
+                    assert kwargs["bounce_interval"] == 10
+                else:
+                    assert kwargs["decoherence_length"] == 1.0
+                return MicrocanonicalResult(positions, None, 2 * num_steps + 1)
             if name == "hmc":
                 recording.append(with_trace)
                 result = positions, np.ones(num_steps, dtype=bool), None, None
@@ -98,8 +111,14 @@ def test_sampler_and_target_selection(monkeypatch):
         assert (axis_limits, ylim) == expected
         outputs.append(output_path.name)
 
-    for name in samplers:
+    def record_chain_path(log_prob, states, *, output_path, **kwargs):
+        assert states.shape == (101, 2)
+        assert np.shares_memory(states, positions)
+        outputs.append(output_path.name)
+
+    for name in frame_samplers:
         monkeypatch.setattr(cli.demos, f"run_{name}_demo", record_demo)
+    monkeypatch.setattr(cli.demos, "save_chain_path", record_chain_path)
     for name, function in zip(
         samplers,
         (
@@ -108,6 +127,8 @@ def test_sampler_and_target_selection(monkeypatch):
             "run_adjusted_langevin",
             "run_hmc",
             "run_nuts",
+            "run_mchmc",
+            "run_mclmc",
         ),
         strict=True,
     ):
@@ -143,7 +164,7 @@ def test_sampler_and_target_selection(monkeypatch):
                         expected.append(f"{name}_{target}_final_slide.tex")
                     elif target == "banana":
                         expected.append("mh_banana_summary.pdf")
-                if only != "static":
+                if only != "static" and name in frame_samplers:
                     expected.append(f"frames-{name}-{target}")
                 start = (-2, -0.5) if target == "banana" else (-2, -2)
                 expected_runs.append((name, start))
@@ -158,7 +179,7 @@ def test_sampler_and_target_selection(monkeypatch):
     check(["mh"], ["banana"], "mh", "--target", "banana")
     check(samplers, ["banana"], "all")
     check(samplers, ["banana", "gaussian"], "all", "--target", "all")
-    check(samplers, ["banana"], "all", only="frames")
+    check(frame_samplers, ["banana"], "all", only="frames")
     check(samplers, ["gaussian"], "all", "--target", "gaussian", only="static")
     check(["ula"], ["banana"], "ula", "--no-frame-marginals", only="frames")
 
@@ -173,3 +194,104 @@ def test_cli_help_and_invalid_arguments(monkeypatch):
         assert "Usage:" in runner.invoke(cli.app, args).output
     for args in (["typo"], ["mh", "--target", "typo"]):
         assert runner.invoke(cli.app, args).exit_code == 2
+
+
+@pytest.mark.parametrize(
+    ("name", "flag", "value"),
+    [("mchmc", "--bounce-interval", "2"), ("mclmc", "--decoherence-length", "0.8")],
+)
+def test_microcanonical_trace_archive_matches_coverage_run(
+    monkeypatch, tmp_path, name, flag, value
+):
+    sample = getattr(cli, f"run_{name}")
+    runs = []
+    coverage_inputs = []
+    path_inputs = []
+    monkeypatch.chdir(tmp_path)
+
+    def record_run(**kwargs):
+        result = sample(**kwargs)
+        runs.append(result)
+        return result
+
+    def record_path(log_prob, positions, *, output_path, **kwargs):
+        path_inputs.append(positions)
+        output_path.parent.mkdir(exist_ok=True, parents=True)
+        output_path.write_bytes(b"Path PDF")
+
+    def record_summary(grid, positions, *, output_path, **kwargs):
+        coverage_inputs.append(positions)
+        output_path.write_bytes(b"Coverage PDF")
+
+    monkeypatch.setattr(cli, f"run_{name}", record_run)
+    monkeypatch.setattr(cli, "evaluate_target_grid", lambda *_: object())
+    monkeypatch.setattr(cli.demos, "save_chain_path", record_path)
+    monkeypatch.setattr(cli.demos, "save_coverage_summary", record_summary)
+    arguments = [
+        name,
+        "--target",
+        "gaussian",
+        "--only",
+        "static",
+        "--draws",
+        "4",
+        "--microcanonical-step-size",
+        "0.2",
+        flag,
+        value,
+    ]
+    runner = CliRunner()
+    archive_path = tmp_path / "outputs" / f"{name}_gaussian_trace.npz"
+    ordinary = runner.invoke(cli.app, arguments)
+    assert ordinary.exit_code == 0, ordinary.output
+    assert len(runs) == 1 and runs[0].trace is None
+    assert not archive_path.exists()
+
+    recorded = runner.invoke(cli.app, [*arguments, "--save-trace"])
+    assert recorded.exit_code == 0, recorded.output
+    assert len(runs) == 2 and runs[-1].trace is not None
+    assert coverage_inputs[-1] is runs[-1].positions
+    np.testing.assert_array_equal(path_inputs[-1], coverage_inputs[-1])
+    np.testing.assert_array_equal(runs[0].positions, runs[-1].positions)
+    with np.load(archive_path, allow_pickle=False) as archive:
+        assert archive["format_version"] == 1
+        assert archive["sampler"] == name
+        assert archive["target"] == "gaussian"
+        assert archive["seed"] == 42
+        assert archive["step_size"] == 0.2
+        assert archive[flag[2:].replace("-", "_")] == float(value)
+        assert archive["total_gradient_evaluations"] == 9
+        coverage = archive_path.with_name(f"{name}_gaussian_summary_marginals.pdf")
+        assert (
+            archive["summary_sha256"]
+            == hashlib.sha256(coverage.read_bytes()).hexdigest()
+        )
+        np.testing.assert_array_equal(archive["positions"], coverage_inputs[-1])
+        np.testing.assert_array_equal(
+            archive["log_denominators"], runs[-1].trace.log_denominators
+        )
+        np.testing.assert_array_equal(
+            archive["energy_errors"], runs[-1].trace.energy_errors
+        )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "flag"),
+    [
+        (["mchmc", "--only", "frames"], "--only"),
+        (["mclmc", "--bounce-interval", "3"], "--bounce-interval"),
+        (["mchmc", "--decoherence-length", "2"], "--decoherence-length"),
+        (["all", "--only", "frames", "--save-trace"], "--save-trace"),
+        (["hmc", "--save-trace"], "--save-trace"),
+        (["mclmc", "--microcanonical-step-size", "0"], "--microcanonical-step-size"),
+        (["mclmc", "--decoherence-length", "nan"], "--decoherence-length"),
+    ],
+)
+def test_microcanonical_cli_rejects_invalid_options(monkeypatch, arguments, flag):
+    def unexpected_grid(*args):
+        pytest.fail("The CLI began plotting before validating its options.")
+
+    monkeypatch.setattr(cli, "evaluate_target_grid", unexpected_grid)
+    result = CliRunner().invoke(cli.app, arguments)
+    assert result.exit_code == 2, result.output
+    assert flag in result.output
