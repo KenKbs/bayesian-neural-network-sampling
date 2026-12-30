@@ -12,16 +12,23 @@ import numpy as np
 import typer
 
 from sampling_based_inference import demos
-from sampling_based_inference.animation import export_mh_frames
-from sampling_based_inference.samplers.hamiltonian import run_hmc
+from sampling_based_inference.animation import export_mh_frames, write_final_slide
+from sampling_based_inference.samplers.hamiltonian import run_hmc, run_hmc_with_trace
 from sampling_based_inference.samplers.langevin import (
     run_adjusted_langevin,
     run_unadjusted_langevin,
 )
 from sampling_based_inference.samplers.metropolis_hastings import run_mh
-from sampling_based_inference.samplers.nuts import run_nuts
+from sampling_based_inference.samplers.nuts import run_nuts, run_nuts_with_trace
 from sampling_based_inference.targets.banana import banana_log_prob
 from sampling_based_inference.targets.gaussian_mixture import gaussian_mixture_log_prob
+from sampling_based_inference.transition_animation import (
+    NUTS_DETAILED_STEPS,
+    FrameLayout,
+    export_hmc_frames,
+    export_langevin_frames,
+    export_nuts_frames,
+)
 from sampling_based_inference.visualization import evaluate_target_grid
 
 
@@ -46,6 +53,15 @@ class Output(StrEnum):
     FRAMES = "frames"
 
 
+_SLIDE_TITLES = {
+    Sampler.MH: "Metropolis--Hastings",
+    Sampler.ULA: "Unadjusted Langevin algorithm",
+    Sampler.MALA: "Metropolis-adjusted Langevin algorithm",
+    Sampler.HMC: "Hamiltonian Monte Carlo",
+    Sampler.NUTS: "The No-U-Turn Sampler",
+}
+
+
 def run_plots(
     sampler: Sampler,
     target: Target,
@@ -55,13 +71,7 @@ def run_plots(
     draws: int = 1000,
     frame_marginals: bool = True,
 ) -> None:
-    if only == Output.FRAMES:
-        if sampler not in (Sampler.MH, Sampler.ALL):
-            raise typer.BadParameter(
-                "Frames are available for MH.", param_hint="--only"
-            )
-        sampler = Sampler.MH
-
+    animate = only != Output.STATIC
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     targets = (Target.BANANA, Target.GAUSSIAN) if target == Target.ALL else (target,)
     for current in targets:
@@ -131,65 +141,100 @@ def run_plots(
                     else limits,
                     output_path=output_dir / f"{method}{suffix}_path.pdf",
                 )
-            # HMC and NUTS only need chain states for the long run. Leave their
-            # optional leapfrog trajectory recording off.
+            recording = {}
+            if animate and method == Sampler.HMC:
+                sample = run_hmc_with_trace
+            elif animate and method == Sampler.NUTS:
+                sample = run_nuts_with_trace
+                recording = {"trace_steps": NUTS_DETAILED_STEPS}
             chain = sample(
                 initial_theta=summary_start,
                 log_prob=summary_log_prob,
                 num_steps=draws,
                 rng_key=jax.random.key(42),
                 **settings,
+                **recording,
             )
             # ULA returns positions directly. Other samplers return them first.
-            positions = (
-                chain.positions
-                if method == Sampler.MH
-                else (chain[0] if isinstance(chain, tuple) else chain)
-            )
+            positions = chain if method == Sampler.ULA else chain[0]
             label = "Random-walk MH" if banana and method == Sampler.MH else method.name
             target_label = "the banana target" if banana else "a correlated Gaussian"
             title = f"{label} on {target_label}"
-            x_label_edge_fraction = 0.65 if banana and method == Sampler.MH else None
+            x_label_edge_fraction = 0.65 if banana else None
             if method in (Sampler.MH, Sampler.MALA, Sampler.HMC):
-                accepted = chain.accepted if method == Sampler.MH else chain[1]
+                accepted = chain[1]
                 logging.getLogger(__name__).info(
                     "%s: accepted %d of %d summary proposals.",
                     title,
                     accepted.sum(),
                     accepted.size,
                 )
-            if method == Sampler.MH and only != Output.STATIC:
-                export_mh_frames(
+            slide_title = _SLIDE_TITLES[method]
+            if animate:
+                frame_dir = output_dir / "animations" / method / current
+                layout = FrameLayout(
                     grid,
-                    chain,
-                    step_size=settings["step_size"],
-                    limits=coverage_xlim,
-                    title=title,
-                    output_dir=output_dir / "animations" / "mh" / current,
-                    show_marginals=frame_marginals,
-                    ylim=coverage_ylim,
-                    x_label_edge_fraction=(
-                        x_label_edge_fraction if frame_marginals else None
-                    ),
+                    coverage_xlim,
+                    coverage_ylim,
+                    frame_marginals,
+                    x_label_edge_fraction if frame_marginals else None,
                 )
+                if method == Sampler.MH:
+                    export_mh_frames(
+                        grid,
+                        chain,
+                        step_size=settings["step_size"],
+                        limits=coverage_xlim,
+                        title=title,
+                        output_dir=frame_dir,
+                        show_marginals=frame_marginals,
+                        ylim=coverage_ylim,
+                        x_label_edge_fraction=layout.x_label_edge_fraction,
+                    )
+                elif method in (Sampler.ULA, Sampler.MALA):
+                    export_langevin_frames(
+                        layout,
+                        positions,
+                        log_prob=summary_log_prob,
+                        step_size=settings["step_size"],
+                        adjustment=chain if method == Sampler.MALA else None,
+                        output_dir=frame_dir,
+                        slide_title=slide_title,
+                    )
+                elif method == Sampler.HMC:
+                    export_hmc_frames(
+                        layout, *chain, output_dir=frame_dir, slide_title=slide_title
+                    )
+                else:
+                    export_nuts_frames(
+                        layout, chain, output_dir=frame_dir, slide_title=slide_title
+                    )
             if only == Output.FRAMES:
                 continue
             summaries = [(f"{method}_{current}_summary_marginals.pdf", True)]
             if banana and method == Sampler.MH:
                 summaries.append(("mh_banana_summary.pdf", False))
             for filename, show_marginals in summaries:
+                summary = output_dir / filename
                 demos.save_coverage_summary(
                     grid,
                     positions,
                     axis_limits=coverage_xlim,
-                    title=title,
-                    output_path=output_dir / filename,
+                    title=title if method == Sampler.MH else None,
+                    output_path=summary,
                     show_marginals=show_marginals,
                     ylim=coverage_ylim,
                     x_label_edge_fraction=(
                         x_label_edge_fraction if show_marginals else None
                     ),
+                    fixed_marginals=method != Sampler.MH,
                 )
+                if method != Sampler.MH:
+                    write_final_slide(
+                        summary,
+                        output_dir / f"{method}_{current}_final_slide.tex",
+                        slide_title,
+                    )
 
 
 app = typer.Typer(add_completion=False)

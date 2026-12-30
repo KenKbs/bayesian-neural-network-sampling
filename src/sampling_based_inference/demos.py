@@ -111,13 +111,16 @@ def run_mala_demo(
     output_path: Path,
 ) -> None:
     """Run Metropolis-adjusted Langevin and save its path figure."""
-    positions, accepted, probabilities = run_adjusted_langevin(
+    result = run_adjusted_langevin(
         initial_theta=initial_theta,
         log_prob=log_prob,
         step_size=step_size,
         num_steps=num_steps,
         rng_key=jax.random.key(42),
     )
+    positions = result.positions
+    accepted = result.accepted
+    probabilities = result.acceptance_probabilities
     logger.info(f"MALA recorded {positions.shape[0]} positions including the start.")
     logger.info(f"MALA accepted {int(accepted.sum())} of {accepted.size} proposals.")
     logger.info(f"Mean MALA acceptance probability: {float(probabilities.mean()):.1%}")
@@ -228,15 +231,16 @@ def save_coverage_summary(
     positions: jax.Array,
     *,
     axis_limits: tuple[float, float],
-    title: str,
+    title: str | None,
     output_path: Path,
     show_marginals: bool = True,
     ylim: tuple[float, float] | None = None,
     x_label_edge_fraction: float | None = None,
+    fixed_marginals: bool = False,
 ) -> None:
     """Save coverage of the retained states on the target's shared axes."""
     if not np.isfinite(positions).all():
-        raise ValueError(f"{title}: chain contains non-finite positions")
+        raise ValueError(f"{output_path.name}: chain contains non-finite positions")
     figure = plot_sampler_summary(
         grid,
         positions,
@@ -244,6 +248,7 @@ def save_coverage_summary(
         ylim=axis_limits if ylim is None else ylim,
         show_marginals=show_marginals,
         x_label_edge_fraction=x_label_edge_fraction,
+        marginal_scale_draws=positions[1:] if fixed_marginals else None,
     )
     _save_demo(figure, output_path)
 

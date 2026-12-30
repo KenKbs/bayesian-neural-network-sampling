@@ -80,12 +80,13 @@ def test_proposal_and_decision_markers_match_their_arrows():
 
 
 def test_marginals_keep_fixed_scales_as_resolved_draws_accumulate():
-    result = chain(3)
+    result = chain(14)
     grid = evaluate_target_grid(
         banana_log_prob, np.linspace(-6, 6, 41), np.linspace(-6, 6, 41)
     )
     density_limits = None
-    for frame in mh_frames(3):
+    frames = list(mh_frames(14))
+    for frame in frames[:10] + frames[-2:]:
         figure = plot_mh_frame(
             grid,
             result,
@@ -96,7 +97,15 @@ def test_marginals_keep_fixed_scales_as_resolved_draws_accumulate():
             show_marginals=True,
         )
         try:
-            _, top, right = figure.axes
+            joint, top, right = figure.axes
+            start = next(
+                artist for artist in joint.collections if artist.get_label() == "Start"
+            )
+            show_start = frame in [*frames[:4], frames[-1]]
+            assert len(start.get_offsets()) == int(show_start)
+            legend = figure.legends[0]
+            assert legend.get_texts()[-1].get_text() == "Start"
+            np.testing.assert_array_equal(legend.legend_handles[-1].get_sizes(), [32])
             frame_limits = (top.get_ylim(), right.get_xlim())
             if density_limits is None:
                 density_limits = frame_limits
@@ -129,7 +138,7 @@ def test_marginals_keep_fixed_scales_as_resolved_draws_accumulate():
 def test_cli_regenerates_shorter_sequence(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     runner = CliRunner()
-    args = ["all", "--only", "frames", "--no-frame-marginals", "--draws"]
+    args = ["mh", "--only", "frames", "--no-frame-marginals", "--draws"]
     directory = tmp_path / "outputs/animations/mh/banana"
     for n, last in [(2, 7), (1, 4)]:
         result = runner.invoke(cli.app, [*args, str(n)])
@@ -139,5 +148,4 @@ def test_cli_regenerates_shorter_sequence(tmp_path, monkeypatch):
         ]
         assert f"{{0000}}{{{last:04d}}}" in (directory / "example.tex").read_text()
     assert not list((tmp_path / "outputs").glob("*.pdf"))
-    assert runner.invoke(cli.app, ["ula", "--only", "frames"]).exit_code == 2
     assert runner.invoke(cli.app, ["mh", "--draws", "0"]).exit_code == 2
