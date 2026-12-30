@@ -33,7 +33,7 @@ def test_sampler_and_target_selection(monkeypatch):
                 return (*result, momenta) if with_trace else result
             if "trace_steps" in kwargs:
                 assert kwargs["trace_steps"] == 6
-                return NUTSTraceResult(positions, [])
+                return NUTSTraceResult(positions, [], momenta)
             return positions, None
 
         return sample

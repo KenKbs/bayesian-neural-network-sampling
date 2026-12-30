@@ -10,6 +10,7 @@ from .hamiltonian import hamiltonian
 from .integrators import IntegratorState, leapfrog_step
 
 StopReason = Literal["u_turn", "energy", "max_depth"]
+TurnEndpoints = tuple[IntegratorState, IntegratorState]
 
 
 class NUTSExpansion(NamedTuple):
@@ -19,11 +20,13 @@ class NUTSExpansion(NamedTuple):
     path: jax.Array
     merged: bool
     stop_reason: StopReason | None
+    turn_endpoints: TurnEndpoints | None = None
 
 
 class NUTSTraceResult(NamedTuple):
     positions: jax.Array
     expansions: list[list[NUTSExpansion]]
+    initial_momenta: jax.Array
 
 
 def is_u_turn(left: IntegratorState, right: IntegratorState) -> jax.Array:
@@ -53,6 +56,7 @@ class Subtree(NamedTuple):
     candidates: list[jax.Array]
     can_continue: bool
     stop_reason: StopReason | None = None
+    turn_endpoints: TurnEndpoints | None = None
 
 
 def _extend_endpoints(
@@ -78,6 +82,7 @@ def build_tree(
     *,
     max_delta_energy: float = 1000.0,
     trajectory: deque[jax.Array] | None = None,
+    record_turn: bool = False,
 ) -> Subtree:
     """Extend the trajectory by up to 2**depth leapfrog steps.
 
@@ -91,6 +96,7 @@ def build_tree(
         log_slice: Log of the slice threshold for candidate eligibility.
         max_delta_energy: Energy slack beyond the slice cutoff before stopping.
         trajectory: Optional record to extend with every visited position.
+        record_turn: Whether to save the endpoints of the first detected U-turn.
 
     Returns:
         A subtree with endpoints ordered by integration time, all slice-eligible
@@ -158,6 +164,7 @@ def build_tree(
         log_slice,
         max_delta_energy=max_delta_energy,
         trajectory=trajectory,
+        record_turn=record_turn,
     )
 
     # Stop early if the first half encountered a U-turn
@@ -177,6 +184,7 @@ def build_tree(
         log_slice,
         max_delta_energy=max_delta_energy,
         trajectory=trajectory,
+        record_turn=record_turn,
     )
     # Merge both halves, keeping endpoints ordered by
     # integration time, regardless of construction direction.
@@ -190,9 +198,23 @@ def build_tree(
     # Check whether the second half encounterd a U-turn
     # and check whether the combined tree has a U-turn at its endpoints!
     if not second_half.can_continue:
-        return Subtree(left, right, candidates, False, second_half.stop_reason)
+        return Subtree(
+            left,
+            right,
+            candidates,
+            False,
+            second_half.stop_reason,
+            second_half.turn_endpoints,
+        )
     turns = bool(is_u_turn(left, right))
-    return Subtree(left, right, candidates, not turns, "u_turn" if turns else None)
+    return Subtree(
+        left,
+        right,
+        candidates,
+        not turns,
+        "u_turn" if turns else None,
+        (left, right) if turns and record_turn else None,
+    )
 
 
 def nuts_step(
@@ -223,6 +245,30 @@ def nuts_step(
         A position drawn uniformly from the eligible candidates, which include
         the starting position.
     """
+    position, _ = _nuts_step(
+        theta,
+        log_prob,
+        step_size,
+        max_tree_depth,
+        rng_key,
+        max_delta_energy=max_delta_energy,
+        trajectory=trajectory,
+        expansions=expansions,
+    )
+    return position
+
+
+def _nuts_step(
+    theta: jax.Array,
+    log_prob: Callable[[jax.Array], jax.Array],
+    step_size: float,
+    max_tree_depth: int,
+    rng_key: jax.Array,
+    *,
+    max_delta_energy: float,
+    trajectory: deque[jax.Array] | None,
+    expansions: list[NUTSExpansion] | None,
+) -> tuple[jax.Array, jax.Array]:
     assert step_size > 0, f"step_size must be positive, got {step_size}"
     assert max_tree_depth >= 0, (
         f"max_tree_depth must be non-negative, got {max_tree_depth}"
@@ -275,15 +321,19 @@ def nuts_step(
             log_slice,
             max_delta_energy=max_delta_energy,
             trajectory=trajectory,
+            record_turn=expansions is not None,
         )
 
         # A stop inside the new subtree excludes all of its candidates.
         stop_reason = subtree.stop_reason
+        turn_endpoints = subtree.turn_endpoints
         if subtree.can_continue:
             candidates.extend(subtree.candidates)
             left, right = _extend_endpoints(left, right, subtree, direction)
             if bool(is_u_turn(left, right)):
                 stop_reason = "u_turn"
+                if expansions is not None:
+                    turn_endpoints = (left, right)
         if stop_reason is None and depth + 1 == max_tree_depth:
             stop_reason = "max_depth"
 
@@ -293,7 +343,9 @@ def nuts_step(
             visited = tuple(islice(newest_first, len(trajectory) - previous_count))
             path = jnp.stack((endpoint.theta, *reversed(visited)))
             expansions.append(
-                NUTSExpansion(direction, path, subtree.can_continue, stop_reason)
+                NUTSExpansion(
+                    direction, path, subtree.can_continue, stop_reason, turn_endpoints
+                )
             )
         if stop_reason is not None:
             break
@@ -301,7 +353,7 @@ def nuts_step(
     # Randomely select a candidate from the set of candidates
     # This is naive implementation, improved by BLACKJax etc.
     candidate_index = int(jax.random.choice(candidate_key, len(candidates)))
-    return candidates[candidate_index]
+    return candidates[candidate_index], momentum
 
 
 def run_nuts(
@@ -320,7 +372,7 @@ def run_nuts(
     The chain includes the starting position. Recorded trajectories are returned
     as a list because different transitions can take different numbers of steps.
     """
-    positions, trajectories, _ = _run_nuts(
+    result, trajectories = _run_nuts(
         initial_theta,
         log_prob,
         step_size,
@@ -330,7 +382,7 @@ def run_nuts(
         max_delta_energy=max_delta_energy,
         record_trajectories=record_trajectories,
     )
-    return positions, trajectories
+    return result.positions, trajectories
 
 
 def run_nuts_with_trace(
@@ -344,9 +396,9 @@ def run_nuts_with_trace(
     trace_steps: int,
     max_delta_energy: float = 1000.0,
 ) -> NUTSTraceResult:
-    """Run NUTS and record each doubling in the first trace_steps transitions."""
+    """Record momentum and doublings for the first trace_steps transitions."""
     assert trace_steps >= 0, f"trace_steps must be non-negative, got {trace_steps}"
-    positions, _, expansions = _run_nuts(
+    result, _ = _run_nuts(
         initial_theta,
         log_prob,
         step_size,
@@ -356,7 +408,7 @@ def run_nuts_with_trace(
         max_delta_energy=max_delta_energy,
         trace_steps=trace_steps,
     )
-    return NUTSTraceResult(positions, expansions)
+    return result
 
 
 def _run_nuts(
@@ -370,18 +422,19 @@ def _run_nuts(
     max_delta_energy: float,
     record_trajectories: bool = False,
     trace_steps: int = 0,
-) -> tuple[jax.Array, list[jax.Array] | None, list[list[NUTSExpansion]]]:
+) -> tuple[NUTSTraceResult, list[jax.Array] | None]:
     assert num_steps >= 0, f"num_steps must be non-negative, got {num_steps}"
 
     theta = initial_theta
     positions = [theta]
     trajectories = []
     recorded_expansions = []
+    initial_momenta = []
     for i in range(num_steps):
         rng_key, step_key = jax.random.split(rng_key)
         trajectory = deque() if record_trajectories else None
         expansions = [] if i < trace_steps else None
-        theta = nuts_step(
+        theta, momentum = _nuts_step(
             theta,
             log_prob,
             step_size,
@@ -396,5 +449,13 @@ def _run_nuts(
             trajectories.append(jnp.stack(tuple(trajectory)))
         if expansions is not None:
             recorded_expansions.append(expansions)
+            initial_momenta.append(momentum)
 
-    return jnp.stack(positions), trajectories or None, recorded_expansions
+    result = NUTSTraceResult(
+        jnp.stack(positions),
+        recorded_expansions,
+        jnp.stack(initial_momenta)
+        if initial_momenta
+        else jnp.empty_like(initial_theta, shape=(0, *initial_theta.shape)),
+    )
+    return result, trajectories or None

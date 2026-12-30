@@ -45,7 +45,7 @@ uv run sampler-plots all --target all --only frames
 | ULA | A gray drift segment, then a lighter noise segment and an orange landing dot. Both segments clear as the sample joins the history. |
 | MALA | The same gray segments as ULA. The segment to the proposal takes the decision color and ends in a checkmark or cross. |
 | HMC | Sampled momentum direction, progressively revealed leapfrog path, proposal endpoint, and the decision. |
-| NUTS | Actual forward and backward doublings, the stop reason, and the selected state. A dashed segment marks an expansion whose candidates were discarded. |
+| NUTS | Sampled momentum, forward and backward trajectory expansion, the stop reason, and the selected sample in orange. At a U-turn, gray dots mark the two tested endpoints, a dotted line joins them, and purple arrows show the integration directions (`-p_minus` and `p_plus`). Dashed trajectory segments mark discarded subtrees. |
 
 MH, ULA, MALA, and HMC detail up to 12 transitions. NUTS details up to six.
 In MH, the dark ring marks the current position.

@@ -17,13 +17,16 @@ from sampling_based_inference.animation import (
     _REJECTED,
     _coverage_steps,
     _export_frames,
-    _plot_arrow,
     _plot_decision,
     _plot_step_label,
 )
 from sampling_based_inference.samplers.langevin import langevin_mean
 from sampling_based_inference.samplers.metropolis_hastings import MHResult
-from sampling_based_inference.samplers.nuts import NUTSExpansion, NUTSTraceResult
+from sampling_based_inference.samplers.nuts import (
+    NUTSExpansion,
+    NUTSTraceResult,
+    TurnEndpoints,
+)
 from sampling_based_inference.visualization import (
     _SAMPLE,
     TargetGrid,
@@ -32,16 +35,16 @@ from sampling_based_inference.visualization import (
 
 NUTS_DETAILED_STEPS = 6
 _DETAILED_STEPS = 12
-_DRIFT = "#316d92"
 _LANGEVIN_DRIFT = "#4b525b"
 _LANGEVIN_NOISE = "#7c858f"
-_HMC_MOMENTUM = "#7859A6"
-_HMC_MOMENTUM_SCALE = 1.08
-_BACKWARD = "#665681"
+_MOMENTUM = "#7859A6"
+_MOMENTUM_SCALE = 1.08
+_NUTS_RETAINED = "#a2aab2"
+_NUTS_ENDPOINT_SIZE = 9
 _STOP_LABELS = {
-    "u_turn": "U-turn",
+    "u_turn": "U-turn detected",
     "energy": "Energy cutoff",
-    "max_depth": "Depth limit",
+    "max_depth": "Depth limit reached",
 }
 
 Phase = Literal[
@@ -103,10 +106,10 @@ def nuts_frames(
         raise ValueError("NUTS animation requires up to six recorded transitions.")
     yield TransitionFrame("start", 0)
     for step, doublings in enumerate(expansions, 1):
-        if not doublings:  # Zero permitted doublings.
-            yield TransitionFrame("stop", step)
+        yield TransitionFrame("momentum", step)
         for index in range(len(doublings)):
             yield TransitionFrame("expansion", step, index)
+        yield TransitionFrame("stop", step)
         yield TransitionFrame("selected", step)
     for completed in _coverage_steps(draws, len(expansions)):
         yield TransitionFrame("coverage", completed)
@@ -296,6 +299,59 @@ def export_langevin_frames(
     )
 
 
+def _plot_momentum_arrow(
+    ax: Axes,
+    origin: np.ndarray,
+    momentum: np.ndarray,
+    *,
+    scale: float = _MOMENTUM_SCALE,
+) -> None:
+    displacement = scale * momentum
+    length = np.linalg.norm(displacement)
+    if np.isfinite(length) and length > 0:
+        ax.annotate(
+            "",
+            xy=origin + displacement,
+            xytext=origin,
+            arrowprops=dict(
+                arrowstyle="->,head_length=0.25,head_width=0.16",
+                color=_MOMENTUM,
+                lw=1.1,
+                shrinkA=0,
+                shrinkB=0,
+                mutation_scale=min(8, 10 * length),
+            ),
+            zorder=5,
+        )
+
+
+def _plot_u_turn(ax: Axes, endpoints: TurnEndpoints) -> None:
+    minus, plus = endpoints
+    origins = np.asarray([minus.theta, plus.theta])
+    ax.plot(
+        *origins.T,
+        color=_PROPOSED,
+        linewidth=0.8,
+        linestyle=":",
+        dash_capstyle="round",
+        zorder=5,
+    )
+    ax.scatter(
+        *origins.T, s=_NUTS_ENDPOINT_SIZE, color=_PROPOSED, linewidths=0, zorder=6
+    )
+
+    # The minus endpoint advances with a negative integration step.
+    momenta = np.stack((-np.asarray(minus.momentum), np.asarray(plus.momentum)))
+    lower, upper = np.array([ax.get_xlim(), ax.get_ylim()]).T
+    room = np.where(momenta > 0, upper - origins, origins - lower)
+    # Fit the pair together, preserving their relative lengths.
+    toward_edge = (room > 0) & (momenta != 0)
+    max_scale = np.min(room[toward_edge] / np.abs(momenta[toward_edge]), initial=np.inf)
+    scale = min(_MOMENTUM_SCALE, 0.95 * max_scale)
+    for origin, momentum in zip(origins, momenta, strict=True):
+        _plot_momentum_arrow(ax, origin, momentum, scale=scale)
+
+
 def _draw_hmc(
     ax: Axes,
     frame: TransitionFrame,
@@ -307,23 +363,7 @@ def _draw_hmc(
     i = frame.step - 1
     path = trajectories[i]
     if frame.phase == "momentum":
-        displacement = _HMC_MOMENTUM_SCALE * initial_momenta[i]
-        length = np.linalg.norm(displacement)
-        if np.isfinite(length) and length > 0:
-            ax.annotate(
-                "",
-                xy=path[0] + displacement,
-                xytext=path[0],
-                arrowprops=dict(
-                    arrowstyle="->,head_length=0.25,head_width=0.16",
-                    color=_HMC_MOMENTUM,
-                    lw=1.1,
-                    shrinkA=0,
-                    shrinkB=0,
-                    mutation_scale=min(8, 10 * length),
-                ),
-                zorder=5,
-            )
+        _plot_momentum_arrow(ax, path[0], initial_momenta[i])
         return "Momentum resampling", _INK
 
     color = _PROPOSED
@@ -383,55 +423,62 @@ def _draw_nuts(
     frame: TransitionFrame,
     positions: np.ndarray,
     expansions: list[list[NUTSExpansion]],
+    initial_momenta: np.ndarray,
 ) -> tuple[str, str]:
-    if frame.phase == "stop":
-        return _STOP_LABELS["max_depth"], _INK
+    i = frame.step - 1
+    if frame.phase == "momentum":
+        _plot_momentum_arrow(ax, positions[i], initial_momenta[i])
+        return "Momentum resampling", _INK
 
-    steps = expansions[frame.step - 1]
-    selected = frame.phase == "selected"
-    for index, doubling in enumerate(
-        steps if selected else steps[: frame.expansion + 1]
-    ):
-        active = not selected and index == frame.expansion
-        direction_color = _DRIFT if doubling.direction == 1 else _BACKWARD
-        color = direction_color if active else _PROPOSED
+    steps = expansions[i]
+    expanding = frame.phase == "expansion"
+    visible = steps[: frame.expansion + 1] if expanding else steps
+    for index, doubling in enumerate(visible):
+        active = expanding and index == frame.expansion
+        discarded = not active and not doubling.merged
+        if discarded and frame.phase == "selected":
+            continue
         ax.plot(
             *doubling.path.T,
-            linestyle="-" if doubling.merged else "--",
-            color=color,
-            alpha=1 if active else 0.65,
-            linewidth=1.4 if active else 1,
-            zorder=5 if active else 4,
+            linestyle=(0, (2, 1.7)) if discarded else "-",
+            color=_PROPOSED if active or discarded else _NUTS_RETAINED,
+            linewidth=1.2,
+            solid_capstyle="round",
+            zorder=5 if active or discarded else 4,
         )
-        if active and np.isfinite(doubling.path[-2:]).all():
-            _plot_arrow(ax, doubling.path[-2], doubling.path[-1], color, shrink=0)
+        if active and np.isfinite(doubling.path[-1]).all():
+            ax.scatter(
+                *doubling.path[-1],
+                s=_NUTS_ENDPOINT_SIZE,
+                color=_PROPOSED,
+                linewidths=0,
+                zorder=6,
+            )
 
-    if selected:
+    if frame.phase == "selected":
         state = positions[frame.step]
-        ax.scatter(
-            *state,
-            s=28,
-            marker="D",
-            color=_INK,
-            edgecolors="white",
-            linewidths=0.8,
-            zorder=7,
-        )
-        previous = positions[frame.step - 1]
-        if np.array_equal(state, previous):
-            return "Selected the starting position", _INK
-        return "Selected a trajectory position", _INK
+        ax.scatter(*state, s=18, color=_SAMPLE, linewidths=0, zorder=7)
+        if np.array_equal(state, positions[i]):
+            return "Starting position selected", _INK
+        return "Next sample selected", _INK
+
+    if frame.phase == "stop":
+        if not steps:
+            return _STOP_LABELS["max_depth"], _INK
+        last = steps[-1]
+        assert last.stop_reason is not None
+        if last.turn_endpoints is not None:
+            _plot_u_turn(ax, last.turn_endpoints)
+        label = _STOP_LABELS[last.stop_reason]
+        if not last.merged:
+            label += "   ·   Subtree discarded"
+        return label, _INK
 
     doubling = steps[frame.expansion]
     direction = "Forward" if doubling.direction == 1 else "Backward"
     count = len(doubling.path) - 1
-    units = "step" if count == 1 else "steps"
-    label = f"{direction}   ·   {count} {units}"
-    if doubling.stop_reason is not None:
-        label += f"   ·   {_STOP_LABELS[doubling.stop_reason]}"
-    if not doubling.merged:
-        label += " (discarded)"
-    return label, _INK
+    units = "leapfrog step" if count == 1 else "leapfrog steps"
+    return f"{direction} expansion   ·   {count} {units}", _INK
 
 
 def export_nuts_frames(
@@ -450,7 +497,12 @@ def export_nuts_frames(
         layout,
         positions,
         nuts_frames(len(positions) - 1, expansions),
-        partial(_draw_nuts, positions=positions, expansions=expansions),
+        partial(
+            _draw_nuts,
+            positions=positions,
+            expansions=expansions,
+            initial_momenta=np.asarray(result.initial_momenta),
+        ),
         output_dir,
         slide_title,
     )

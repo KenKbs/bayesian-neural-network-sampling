@@ -8,7 +8,9 @@ from matplotlib.collections import PathCollection
 from matplotlib.colors import to_rgba
 from matplotlib.path import Path as MarkerPath
 
+from sampling_based_inference.samplers import nuts
 from sampling_based_inference.samplers.hamiltonian import run_hmc, run_hmc_with_trace
+from sampling_based_inference.samplers.integrators import IntegratorState
 from sampling_based_inference.samplers.langevin import (
     langevin_step,
     run_adjusted_langevin,
@@ -64,7 +66,7 @@ def test_mala_records_the_exact_proposal_even_on_rejection():
         np.testing.assert_array_equal(result.positions[i + 1], expected)
 
 
-def test_nuts_doublings_reconstruct_the_recorded_path_in_both_directions():
+def test_nuts_doublings_reconstruct_the_recorded_path_in_both_directions(monkeypatch):
     arguments = (
         jnp.array([-2.0, -0.5]),
         banana_log_prob,
@@ -74,12 +76,39 @@ def test_nuts_doublings_reconstruct_the_recorded_path_in_both_directions():
         jax.random.key(42),
     )
     expected, paths = run_nuts(*arguments, record_trajectories=True)
+    original_is_u_turn = nuts.is_u_turn
+    detected_turns = []
+
+    def observe_u_turn(left, right):
+        turns = original_is_u_turn(left, right)
+        if bool(turns):
+            detected_turns.append((left, right))
+        return turns
+
+    monkeypatch.setattr(nuts, "is_u_turn", observe_u_turn)
     result = run_nuts_with_trace(*arguments, trace_steps=6)
     np.testing.assert_array_equal(result.positions, expected)
     assert len(result.expansions) == 6
+    assert result.initial_momenta.shape == (6, 2)
     assert {exp.direction for steps in result.expansions for exp in steps} == {-1, 1}
-    assert any(not exp.merged for steps in result.expansions for exp in steps)
+    turn_stops = [
+        steps[-1] for steps in result.expansions if steps[-1].stop_reason == "u_turn"
+    ]
+    assert {stop.merged for stop in turn_stops} == {True, False}
+    for stop, (left, right) in zip(
+        turn_stops, detected_turns[: len(turn_stops)], strict=True
+    ):
+        assert stop.turn_endpoints is not None
+        assert stop.turn_endpoints[0] is left
+        assert stop.turn_endpoints[1] is right
+    key = arguments[-1]
     for i, doublings in enumerate(result.expansions):
+        key, step_key = jax.random.split(key)
+        momentum_key, *_ = jax.random.split(step_key, 4)
+        np.testing.assert_array_equal(
+            result.initial_momenta[i],
+            jax.random.normal(momentum_key, (2,), dtype=result.positions.dtype),
+        )
         reconstructed = result.positions[i : i + 1]
         available = [reconstructed]
         for depth, expansion in enumerate(doublings):
@@ -112,21 +141,24 @@ def test_nuts_short_runs_record_depth_and_energy_stops():
     depth = run_nuts_with_trace(initial, gaussian, 0.1, 1, 1, key, trace_steps=6)
     (expansion,) = depth.expansions[0]
     assert expansion.stop_reason == "max_depth" and expansion.merged
+    assert expansion.turn_endpoints is None
 
     energy = run_nuts_with_trace(initial, gaussian, 100.0, 1, 6, key, trace_steps=6)
     (expansion,) = energy.expansions[0]
     assert expansion.stop_reason == "energy" and not expansion.merged
+    assert expansion.turn_endpoints is None
     np.testing.assert_array_equal(energy.positions[1], initial)
 
     zero = run_nuts_with_trace(initial, gaussian, 0.1, 1, 0, key, trace_steps=6)
     frames = list(nuts_frames(1, zero.expansions))
     assert [frame.phase for frame in frames] == [
         "start",
+        "momentum",
         "stop",
         "selected",
         "coverage",
     ]
-    assert [frame.completed for frame in frames] == [0, 0, 1, 1]
+    assert [frame.completed for frame in frames] == [0, 0, 0, 1, 1]
 
 
 def test_landing_and_final_coverage_frames_use_the_same_marginal_scales():
@@ -372,7 +404,7 @@ def test_hmc_reveals_the_sampled_direction_and_leapfrog_progress():
             plt.close(figure)
 
 
-def test_hmc_rejected_path_and_nuts_discarded_subtree_have_distinct_markers():
+def test_hmc_rejected_path_uses_a_red_cross():
     layout = _layout(marginals=False)
     states = np.array([[0, 1], [0, 1]])
     path = np.array([[0, 1], [1, 0.5], [2, 0]])
@@ -390,31 +422,97 @@ def test_hmc_rejected_path_and_nuts_discarded_subtree_have_distinct_markers():
         ),
         accepted=accepted,
     )
-    nuts = plot_transition_frame(
-        layout,
-        states,
-        TransitionFrame("expansion", 1),
-        partial(
-            _draw_nuts,
-            positions=states,
-            expansions=[[NUTSExpansion(1, path, False, "u_turn")]],
-        ),
-    )
     try:
-        for figure in (hmc, nuts):
-            assert all(
-                collection.get_facecolors().size
-                for collection in figure.axes[0].collections
-                if isinstance(collection, PathCollection)
-            )
+        assert all(
+            collection.get_facecolors().size
+            for collection in hmc.axes[0].collections
+            if isinstance(collection, PathCollection)
+        )
         cross, trajectory = hmc.axes[0].lines
         assert cross.get_marker() == "x"
         np.testing.assert_array_equal(cross.get_xydata()[0], path[-1])
         assert cross.get_markeredgecolor() == trajectory.get_color() == "#b42e39"
-        (sequence,) = nuts.axes[0].lines
-        assert sequence.get_linestyle() == "--"
-        assert "U-turn" in nuts.texts[0].get_text()
-        assert "(discarded)" in nuts.texts[0].get_text()
     finally:
         plt.close(hmc)
-        plt.close(nuts)
+
+
+def test_nuts_reveals_expansions_before_showing_the_stop_and_selected_sample():
+    layout = _layout(marginals=False)
+    retained = np.array([[0, 1], [-1, 0.5]])
+    discarded = np.array([[0, 1], [1, 0.5], [2, 0]])
+    endpoints = (
+        IntegratorState(discarded[1], np.array([0.6, 6.0]), np.zeros(2)),
+        IntegratorState(discarded[2], np.array([-0.5, 0.1]), np.zeros(2)),
+    )
+    states = retained
+    expansions = [
+        [
+            NUTSExpansion(-1, retained, True, None),
+            NUTSExpansion(1, discarded, False, "u_turn", endpoints),
+        ]
+    ]
+    frames = list(nuts_frames(1, expansions))
+    assert [frame.phase for frame in frames] == [
+        "start",
+        "momentum",
+        "expansion",
+        "expansion",
+        "stop",
+        "selected",
+        "coverage",
+    ]
+    assert [frame.completed for frame in frames] == [0, 0, 0, 0, 0, 1, 1]
+    overlay = partial(
+        _draw_nuts,
+        positions=states,
+        expansions=expansions,
+        initial_momenta=np.array([[0.5, 0.25]]),
+    )
+    momentum, expansion, stop, selected = [
+        plot_transition_frame(layout, states, frames[i], overlay) for i in (1, 3, 4, 5)
+    ]
+    try:
+        (arrow,) = momentum.axes[0].texts
+        np.testing.assert_allclose(arrow.xy, states[0] + [0.54, 0.27])
+        assert arrow.arrow_patch.get_edgecolor() == to_rgba("#7859A6")
+        previous, current = expansion.axes[0].lines
+        np.testing.assert_array_equal(previous.get_xydata(), retained)
+        np.testing.assert_array_equal(current.get_xydata(), discarded)
+        assert previous.get_color() == "#a2aab2"
+        assert current.get_color() == "#666a73" and not current.is_dashed()
+        assert "Forward expansion" in expansion.texts[0].get_text()
+        _, discarded_path, displacement = stop.axes[0].lines
+        assert discarded_path.get_linestyle() == "--"
+        assert "U-turn detected" in stop.texts[0].get_text()
+        assert "Subtree discarded" in stop.texts[0].get_text()
+        scale = (
+            0.95 * (endpoints[0].theta[1] - layout.ylim[0]) / endpoints[0].momentum[1]
+        )
+        np.testing.assert_array_equal(displacement.get_xydata(), discarded[1:])
+        assert displacement.get_linestyle() == ":"
+        assert displacement.get_linewidth() == 0.8
+        markers = stop.axes[0].collections[-1]
+        expansion_marker = expansion.axes[0].collections[-1]
+        np.testing.assert_array_equal(markers.get_offsets(), discarded[1:])
+        np.testing.assert_array_equal(
+            markers.get_facecolors(), expansion_marker.get_facecolors()
+        )
+        np.testing.assert_array_equal(markers.get_sizes(), expansion_marker.get_sizes())
+        display_momenta = (-endpoints[0].momentum, endpoints[1].momentum)
+        for arrow, endpoint, display_momentum in zip(
+            stop.axes[0].texts, endpoints, display_momenta, strict=True
+        ):
+            np.testing.assert_array_equal(arrow.xyann, endpoint.theta)
+            np.testing.assert_allclose(
+                arrow.xy, endpoint.theta + scale * display_momentum
+            )
+            assert arrow.arrow_patch.get_edgecolor() == to_rgba("#7859A6")
+        assert not expansion.axes[0].texts and not selected.axes[0].texts
+        (trajectory,) = selected.axes[0].lines
+        np.testing.assert_array_equal(trajectory.get_xydata(), retained)
+        landing = selected.axes[0].collections[-1]
+        np.testing.assert_array_equal(landing.get_offsets()[0], states[1])
+        np.testing.assert_array_equal(landing.get_facecolors()[0], to_rgba("#ad481d"))
+    finally:
+        for figure in (momentum, expansion, stop, selected):
+            plt.close(figure)
