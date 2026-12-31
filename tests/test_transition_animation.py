@@ -25,6 +25,7 @@ from sampling_based_inference.samplers.microcanonical import (
 from sampling_based_inference.samplers.nuts import (
     NUTSExpansion,
     run_nuts,
+    run_nuts_with_cost,
     run_nuts_with_trace,
 )
 from sampling_based_inference.targets.banana import banana_log_prob
@@ -138,6 +139,35 @@ def test_nuts_doublings_reconstruct_the_recorded_path_in_both_directions(monkeyp
         assert np.any(
             np.all(np.concatenate(available) == result.positions[i + 1], axis=1)
         )
+
+
+def test_nuts_budget_counts_complete_transitions_and_preserves_prefix():
+    initial = jnp.array([-2.0, -0.5])
+    key = jax.random.key(42)
+    max_depth = 6
+    draws = 4
+    expected, paths = run_nuts(
+        initial, banana_log_prob, 0.1, draws, max_depth, key, record_trajectories=True
+    )
+    assert paths is not None
+    cumulative = np.cumsum([len(path) - 1 for path in paths])
+    args = (initial, banana_log_prob, 0.1, max_depth, key)
+
+    counted, budget_used = run_nuts_with_cost(*args, num_steps=draws)
+    np.testing.assert_array_equal(counted.positions, expected)
+    assert budget_used == cumulative[-1]
+    assert not counted.expansions
+
+    exact_budget = int(cumulative[0])
+    overshoot_budget = exact_budget + 1
+    assert overshoot_budget < cumulative[1]
+    for budget, retained in ((exact_budget, 1), (overshoot_budget, 2)):
+        result, budget_used = run_nuts_with_cost(*args, budget=budget, trace_steps=6)
+        assert budget_used == cumulative[retained - 1]
+        np.testing.assert_array_equal(result.positions, expected[: retained + 1])
+        assert len(result.expansions) == len(result.initial_momenta) == retained
+        phases = [frame.phase for frame in nuts_frames(retained, result.expansions)]
+        assert phases[-1] == "coverage"
 
 
 def test_nuts_short_runs_record_depth_and_energy_stops():

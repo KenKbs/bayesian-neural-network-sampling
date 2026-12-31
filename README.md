@@ -7,6 +7,7 @@ Select a sampler with the first argument. The target defaults to the banana.
 | --- | --- |
 | `uv run sampler-plots mh` | MH on the banana |
 | `uv run sampler-plots hmc --target gaussian` | HMC on the correlated Gaussian |
+| `uv run sampler-plots all --budget 5000` | All seven samplers on the banana, each with a budget of 5,000 |
 | `uv run sampler-plots mclmc --target gaussian --save-trace` | MCLMC on the correlated Gaussian with a replay trace |
 | `uv run sampler-plots mh --target all` | MH on both targets |
 | `uv run sampler-plots all` | All seven samplers on the banana |
@@ -14,10 +15,17 @@ Select a sampler with the first argument. The target defaults to the banana.
 
 Each sampler–target pair produces a path PDF, a frame sequence, and a coverage
 figure in `outputs/<sampler>_<target>_summary_marginals.pdf`.
-The coverage figure shows
+By default, the coverage figure shows
 1,000 post-transition chain states. Blue curves are the target marginals and
 orange histograms count visits, including repeated positions after rejection.
 HMC and NUTS use one selected chain state per transition for these histograms.
+
+Use `--draws` to set the number of transitions or `--budget` to set a nominal
+evaluation budget per sampler and target. MH, ULA, and MALA cost one unit per
+draw, MCHMC and MCLMC cost two, and HMC and NUTS cost one per leapfrog step.
+Fixed-cost samplers round down to whole draws. NUTS retains the full transition
+that reaches or exceeds the budget. The CLI logs the retained draws and nominal
+cost for each run.
 
 For comparison, all coverage runs use seed 42, with the same starting point and
 axes for a given target. The banana runs start at (−2, −0.5) and display
@@ -103,8 +111,7 @@ checkmark for acceptance and a red cross for rejection, with matching arrows
 or paths. The histograms update once per completed transition on fixed density
 scales. Orange arrowheads mark bars that extend beyond the panel.
 The remaining draws appear in up to 24 batches, ending on the coverage view.
-`--draws` sets the run length (default 1,000). `--no-frame-marginals` applies to
-the frames alone.
+`--no-frame-marginals` applies to the frames alone.
 
 ### Build Beamer PDFs
 

@@ -35,7 +35,7 @@ from sampling_based_inference.samplers.microcanonical import (
     run_mchmc,
     run_mclmc,
 )
-from sampling_based_inference.samplers.nuts import run_nuts, run_nuts_with_trace
+from sampling_based_inference.samplers.nuts import run_nuts_with_cost
 from sampling_based_inference.targets.banana import banana_log_prob
 from sampling_based_inference.targets.gaussian_mixture import gaussian_mixture_log_prob
 from sampling_based_inference.transition_animation import (
@@ -84,6 +84,15 @@ _SLIDE_TITLES = {
 _MICROCANONICAL = (Sampler.MCHMC, Sampler.MCLMC)
 _COVERAGE_SEED = 42
 _TRACE_FORMAT_VERSION = 1
+_HMC_LEAPFROG_STEPS = 8
+_FIXED_DRAW_COSTS = {
+    Sampler.MH: 1,
+    Sampler.ULA: 1,
+    Sampler.MALA: 1,
+    Sampler.HMC: _HMC_LEAPFROG_STEPS,
+    Sampler.MCHMC: 2,
+    Sampler.MCLMC: 2,
+}
 
 
 def _microcanonical_runners(
@@ -238,6 +247,7 @@ def run_plots(
     *,
     only: Output = Output.ALL,
     draws: int | None = None,
+    budget: int | None = None,
     frame_marginals: bool = True,
     microcanonical_step_size: float | None = None,
     bounce_interval: int | None = None,
@@ -245,6 +255,22 @@ def run_plots(
     save_trace: bool = False,
     replay_trace: Path | None = None,
 ) -> None:
+    methods = tuple(method for method in Sampler if method != Sampler.ALL)
+    if sampler != Sampler.ALL:
+        methods = (sampler,)
+    if budget is not None:
+        if draws is not None:
+            raise typer.BadParameter(
+                "Use either --budget or --draws.", param_hint="--budget"
+            )
+        for method in methods:
+            minimum = _FIXED_DRAW_COSTS.get(method, 1)
+            if budget < minimum:
+                raise typer.BadParameter(
+                    f"{method} requires a budget of at least {minimum} for one draw.",
+                    param_hint="--budget",
+                )
+
     replayed, replayed_summary_digest = None, None
     if replay_trace is not None:
         if sampler not in _MICROCANONICAL or target == Target.ALL:
@@ -256,6 +282,7 @@ def run_plots(
             option is not None
             for option in (
                 draws,
+                budget,
                 microcanonical_step_size,
                 bounce_interval,
                 decoherence_length,
@@ -321,15 +348,14 @@ def run_plots(
             Sampler.HMC: (
                 demos.run_hmc_demo,
                 run_hmc,
-                {"step_size": 0.1, "num_integration_steps": 8},
+                {"step_size": 0.1, "num_integration_steps": _HMC_LEAPFROG_STEPS},
             ),
             Sampler.NUTS: (
                 demos.run_nuts_demo,
-                run_nuts,
+                run_nuts_with_cost,
                 {"step_size": 0.1, "max_tree_depth": 6},
             ),
         }
-        methods = (*runners, *microcanonical) if sampler == Sampler.ALL else (sampler,)
         suffix = "_banana" if banana else ""
         for method in methods:
             is_microcanonical = method in microcanonical
@@ -354,21 +380,39 @@ def run_plots(
                     )
                 if animate and method == Sampler.HMC:
                     sample = run_hmc_with_trace
-                elif animate and method == Sampler.NUTS:
-                    sample = run_nuts_with_trace
-                    recording = {"trace_steps": NUTS_DETAILED_STEPS}
+                elif method == Sampler.NUTS:
+                    recording = {
+                        "budget": budget,
+                        "trace_steps": NUTS_DETAILED_STEPS if animate else 0,
+                    }
+            cost_per_draw = _FIXED_DRAW_COSTS.get(method)
+            num_steps = 1000 if draws is None else draws
+            if budget is not None:
+                num_steps = None if cost_per_draw is None else budget // cost_per_draw
             chain = replayed
             if chain is None:
                 chain = sample(
                     initial_theta=summary_start,
                     log_prob=summary_log_prob,
-                    num_steps=1000 if draws is None else draws,
+                    num_steps=num_steps,
                     rng_key=jax.random.key(_COVERAGE_SEED),
                     **settings,
                     **recording,
                 )
-            # ULA returns positions directly. Other samplers return them first.
-            positions = chain if method == Sampler.ULA else chain[0]
+            if cost_per_draw is None:
+                chain, budget_used = chain
+                positions = chain.positions
+            else:
+                positions = chain if method == Sampler.ULA else chain[0]
+                budget_used = (len(positions) - 1) * cost_per_draw
+            logging.getLogger(__name__).info(
+                "%s on %s, retained draws %d, nominal budget used %d%s",
+                method,
+                current,
+                len(positions) - 1,
+                budget_used,
+                f", requested budget {budget}" if budget is not None else "",
+            )
             label = "Random-walk MH" if banana and method == Sampler.MH else method.name
             target_label = "the banana target" if banana else "a correlated Gaussian"
             title = f"{label} on {target_label}"
@@ -499,6 +543,10 @@ def generate(
         int | None,
         typer.Option(min=1, help="Transitions to sample (default 1000)."),
     ] = None,
+    budget: Annotated[
+        int | None,
+        typer.Option(min=1, help="Nominal evaluation budget per sampler and target."),
+    ] = None,
     frame_marginals: Annotated[
         bool,
         typer.Option(
@@ -534,6 +582,7 @@ def generate(
         Path("outputs"),
         only=only,
         draws=draws,
+        budget=budget,
         frame_marginals=frame_marginals,
         microcanonical_step_size=microcanonical_step_size,
         bounce_interval=bounce_interval,
