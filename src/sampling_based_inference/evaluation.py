@@ -1,5 +1,6 @@
 """Distribution overlap and repeated budget-based runs."""
 
+import json
 from collections.abc import Callable, Iterator, Sequence
 from itertools import groupby
 from typing import NamedTuple
@@ -22,6 +23,7 @@ from sampling_based_inference.sampling import (
 )
 
 DEFAULT_GRID_SIZE = 15
+SEED_PROTOCOL_VERSION = 1
 
 
 class OverlapGrid(NamedTuple):
@@ -107,6 +109,11 @@ class EvaluationRun(NamedTuple):
     retained_draws: int
     overlap_score: float
 
+    def csv_row(self) -> dict:
+        row = self._asdict()
+        row["parameters"] = json.dumps(self.parameters, sort_keys=True)
+        return row
+
 
 def evaluation_seed(base: int, sampler: Sampler, target: Target, run_index: int) -> int:
     sampler_offset = run_index * len(SAMPLERS) + SAMPLERS.index(sampler)
@@ -120,8 +127,10 @@ def evaluate_runs(
     runs: int,
     seed: int,
     grid_size: int,
+    run_indices: Sequence[int] | None = None,
 ) -> Iterator[EvaluationRun]:
     """Evaluate cases grouped by target, reusing the reference grid across runs."""
+    indices = range(runs) if run_indices is None else run_indices
     for target, target_cases in groupby(cases, key=lambda case: case.target):
         log_prob, start, bounds = target_definition(target)
         grid = overlap_grid(log_prob, bounds, grid_size)
@@ -132,7 +141,7 @@ def evaluate_runs(
             parameters = case.parameters
             if sampler == Sampler.NUTS:
                 parameters = parameters | {"budget": budget}
-            for run_index in range(runs):
+            for run_index in indices:
                 run_seed = evaluation_seed(seed, sampler, target, run_index)
                 try:
                     result = sample(

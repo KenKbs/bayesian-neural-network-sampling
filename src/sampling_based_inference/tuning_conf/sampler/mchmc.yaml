@@ -1,0 +1,4 @@
+name: mchmc
+parameters:
+  step_size: null
+  bounce_interval: null

@@ -1,7 +1,6 @@
 """Run and save repeated sampler evaluations from the command line."""
 
 import csv
-import json
 import math
 from collections import defaultdict
 from pathlib import Path
@@ -168,9 +167,7 @@ def evaluate(
             for result in evaluate_runs(
                 cases, budget=budget, runs=runs, seed=seed, grid_size=grid_size
             ):
-                row = result._asdict()
-                row["parameters"] = json.dumps(result.parameters, sort_keys=True)
-                writer.writerow(row)
+                writer.writerow(result.csv_row())
                 file.flush()
                 scores[result.sampler, result.target].append(result.overlap_score)
     except FileExistsError as error:

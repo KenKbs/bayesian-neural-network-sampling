@@ -1,0 +1,7 @@
+# @package _global_
+phase: final
+hydra:
+  mode: MULTIRUN
+  sweeper:
+    params:
+      chain_index: range(0,${runs})

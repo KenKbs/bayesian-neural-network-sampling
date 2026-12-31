@@ -63,6 +63,46 @@ each sampler and target. The CSV records each run's seed, resolved parameters,
 retained draws, nominal cost, and score. It defaults to
 `outputs/evaluation_runs.csv`. Use `--output` to choose a new file for each experiment.
 
+## Tune sampler parameters
+
+Use `sampler-tune` for an exhaustive Hydra grid search. `sampler` selects the
+defaults and `grid` lists the parameters available for that sampler. Each
+template starts at the shared defaults. This example sweeps two HMC step sizes
+as a smoke test.
+
+```bash
+uv run sampler-tune -m sampler=hmc grid=hmc target=banana budget=32 runs=2 \
+  sampler.parameters.step_size=0.1,0.2 execution.workers=2 \
+  hydra.sweep.dir=outputs/tuning/hmc-smoke
+uv run sampler-tune-aggregate outputs/tuning/hmc-smoke
+```
+
+A Joblib worker runs all chains for its configuration sequentially. Every
+configuration for a sampler and target uses the same seeds. Set `seed` and
+`grid_size` to override the defaults of 42 and 15. Use `execution.workers` to
+set the number of concurrent jobs (default one). BLAS and OpenMP default to
+one thread when their environment settings are unset.
+
+Use a fresh sweep directory for each experiment. Hydra saves its configuration
+snapshots and logs there, alongside a `chains.csv` and `summary.json` for each
+job. Aggregation writes `tuning_summary.csv` with job statuses and
+`best_parameters.json` with the highest-scoring complete configuration for each
+sampler and target, its resolved parameters, and its actual tuning seeds.
+
+For final evaluation, load a winner and let Hydra run one job per chain.
+Final evaluation inherits the winner's budget and grid size and uses fresh
+seeds by default. An explicit `seed` must also produce seeds disjoint from
+the recorded tuning seeds.
+
+```bash
+uv run sampler-tune -m workflow=final sampler=hmc target=banana runs=2 \
+  winner_file=outputs/tuning/hmc-smoke/best_parameters.json execution.workers=2 \
+  hydra.sweep.dir=outputs/tuning/hmc-final-smoke
+uv run sampler-tune-aggregate outputs/tuning/hmc-final-smoke
+```
+
+The final aggregation produces `final_chains.csv` and `final_summary.csv`.
+
 ## Microcanonical samplers
 
 MCHMC and MCLMC use one Minimal Norm step per draw. MCHMC fully resamples the
