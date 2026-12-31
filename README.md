@@ -36,6 +36,33 @@ the same chain.
 
 The original `uv run main.py` entry point runs all samplers on both targets.
 
+## Evaluate samplers
+
+```bash
+uv run sampler-evaluate --sampler all --target banana --budget 5000 --runs 100
+```
+
+Each chain gets the requested nominal budget and a reproducible seed. Evaluation
+uses the same targets, starting positions, and sampler defaults as coverage plots.
+It scores the overlap of target and empirical probability mass across a 15 × 15
+grid covering the plotted region, plus one bin for all draws outside that region.
+The score is 100 times the sum of the smaller probability in each bin. It uses
+every post-transition state, including repeated positions after rejection.
+
+Use `--target all` for both targets, `--grid-size` to set the bins per axis, and
+`--seed` to set the base seed (default 42). Sampler-specific flags can be combined
+in one run. For example, `--mh-step-size 0.7 --hmc-leapfrog-steps 5` changes the
+MH proposal scale and HMC trajectory length. Each sampler has a `--<sampler>-step-size`
+flag. NUTS also accepts `--nuts-max-tree-depth` and `--nuts-max-delta-energy`,
+MCHMC accepts `--mchmc-bounce-interval`, and MCLMC accepts
+`--mclmc-decoherence-length`. HMC's nominal cost per draw follows its configured
+leapfrog count.
+
+The command prints the mean and population standard deviation of run scores for
+each sampler and target. The CSV records each run's seed, resolved parameters,
+retained draws, nominal cost, and score. It defaults to
+`outputs/evaluation_runs.csv`. Use `--output` to choose a new file for each experiment.
+
 ## Microcanonical samplers
 
 MCHMC and MCLMC use one Minimal Norm step per draw. MCHMC fully resamples the

@@ -16,6 +16,7 @@ dependencies = [
 
 [project.scripts]
 sampler-plots = "sampling_based_inference.cli:app"
+sampler-evaluate = "sampling_based_inference.evaluation_cli:app"
 
 [project.optional-dependencies]
 cuda13 = [

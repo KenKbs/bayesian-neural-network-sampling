@@ -11,6 +11,7 @@ from .integrators import IntegratorState, leapfrog_step
 
 StopReason = Literal["u_turn", "energy", "max_depth"]
 TurnEndpoints = tuple[IntegratorState, IntegratorState]
+DEFAULT_MAX_DELTA_ENERGY = 1000.0
 
 
 class NUTSExpansion(NamedTuple):
@@ -80,7 +81,7 @@ def build_tree(
     depth: int,
     log_slice: jax.Array,
     *,
-    max_delta_energy: float = 1000.0,
+    max_delta_energy: float = DEFAULT_MAX_DELTA_ENERGY,
     trajectory: deque[jax.Array] | None = None,
     record_turn: bool = False,
 ) -> Subtree:
@@ -224,7 +225,7 @@ def nuts_step(
     max_tree_depth: int,
     rng_key: jax.Array,
     *,
-    max_delta_energy: float = 1000.0,
+    max_delta_energy: float = DEFAULT_MAX_DELTA_ENERGY,
     trajectory: deque[jax.Array] | None = None,
     expansions: list[NUTSExpansion] | None = None,
 ) -> jax.Array:
@@ -364,7 +365,7 @@ def run_nuts(
     max_tree_depth: int,
     rng_key: jax.Array,
     *,
-    max_delta_energy: float = 1000.0,
+    max_delta_energy: float = DEFAULT_MAX_DELTA_ENERGY,
     record_trajectories: bool = False,
 ) -> tuple[jax.Array, list[jax.Array] | None]:
     """Run a NUTS chain and optionally record its leapfrog trajectories.
@@ -394,7 +395,7 @@ def run_nuts_with_trace(
     rng_key: jax.Array,
     *,
     trace_steps: int,
-    max_delta_energy: float = 1000.0,
+    max_delta_energy: float = DEFAULT_MAX_DELTA_ENERGY,
 ) -> NUTSTraceResult:
     """Record momentum and doublings for the first trace_steps transitions."""
     result, _, _ = _run_nuts(
@@ -420,7 +421,7 @@ def run_nuts_with_cost(
     num_steps: int | None = None,
     budget: int | None = None,
     trace_steps: int = 0,
-    max_delta_energy: float = 1000.0,
+    max_delta_energy: float = DEFAULT_MAX_DELTA_ENERGY,
 ) -> tuple[NUTSTraceResult, int]:
     """Return the chain, optional detailed trace, and total leapfrog steps.
 

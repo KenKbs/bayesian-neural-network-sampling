@@ -13,7 +13,7 @@ from sampling_based_inference.samplers.langevin import (
     run_unadjusted_langevin,
 )
 from sampling_based_inference.samplers.metropolis_hastings import run_mh
-from sampling_based_inference.samplers.nuts import run_nuts
+from sampling_based_inference.samplers.nuts import DEFAULT_MAX_DELTA_ENERGY, run_nuts
 from sampling_based_inference.visualization import (
     TargetGrid,
     plot_leapfrog_path,
@@ -193,6 +193,7 @@ def run_nuts_demo(
     max_tree_depth: int,
     axis_limits: tuple[float, float],
     output_path: Path,
+    max_delta_energy: float = DEFAULT_MAX_DELTA_ENERGY,
 ) -> None:
     """Run NUTS and show one leapfrog trajectory with its selected position."""
     positions, trajectories = run_nuts(
@@ -202,6 +203,7 @@ def run_nuts_demo(
         num_steps=num_steps,
         max_tree_depth=max_tree_depth,
         rng_key=jax.random.key(42),
+        max_delta_energy=max_delta_energy,
         record_trajectories=True,
     )
     logger.info(f"NUTS recorded {positions.shape[0]} positions including the start.")

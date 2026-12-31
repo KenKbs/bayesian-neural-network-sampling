@@ -123,20 +123,8 @@ def test_sampler_and_target_selection(monkeypatch):
     for name in path_demos:
         monkeypatch.setattr(cli.demos, f"run_{name}_demo", record_demo)
     monkeypatch.setattr(cli.demos, "save_chain_path", record_chain_path)
-    for name, function in zip(
-        samplers,
-        (
-            "run_mh",
-            "run_unadjusted_langevin",
-            "run_adjusted_langevin",
-            "run_hmc",
-            "run_nuts_with_cost",
-            "run_mchmc",
-            "run_mclmc",
-        ),
-        strict=True,
-    ):
-        monkeypatch.setattr(cli, function, fake_sampler(name))
+    for name in samplers:
+        monkeypatch.setitem(cli.SAMPLER_RUNNERS, cli.Sampler(name), fake_sampler(name))
     monkeypatch.setattr(cli, "evaluate_target_grid", lambda *_: grid)
     monkeypatch.setattr(cli.demos, "save_coverage_summary", record_summary)
     monkeypatch.setattr(
@@ -296,7 +284,8 @@ def test_invalid_budgets_are_rejected_before_plotting(monkeypatch, arguments, me
 def test_microcanonical_trace_archive_matches_coverage_run(
     monkeypatch, tmp_path, name, flag, value
 ):
-    sample = getattr(cli, f"run_{name}")
+    method = cli.Sampler(name)
+    sample = cli.SAMPLER_RUNNERS[method]
     runs = []
     coverage_inputs = []
     path_inputs = []
@@ -317,7 +306,7 @@ def test_microcanonical_trace_archive_matches_coverage_run(
         coverage_inputs.append(positions)
         output_path.write_bytes(b"Coverage PDF")
 
-    monkeypatch.setattr(cli, f"run_{name}", record_run)
+    monkeypatch.setitem(cli.SAMPLER_RUNNERS, method, record_run)
     monkeypatch.setattr(cli, "evaluate_target_grid", lambda *_: object())
     monkeypatch.setattr(cli.demos, "save_chain_path", record_path)
     monkeypatch.setattr(cli.demos, "save_coverage_summary", record_summary)
