@@ -1,0 +1,7 @@
+# @package _global_
+grid_sampler: mclmc
+hydra:
+  sweeper:
+    params:
+      sampler.parameters.step_size: "null"
+      sampler.parameters.decoherence_length: "null"

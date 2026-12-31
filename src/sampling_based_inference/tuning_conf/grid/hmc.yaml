@@ -1,0 +1,7 @@
+# @package _global_
+grid_sampler: hmc
+hydra:
+  sweeper:
+    params:
+      sampler.parameters.step_size: "null"
+      sampler.parameters.num_integration_steps: "null"

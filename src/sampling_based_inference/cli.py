@@ -5,7 +5,6 @@ import logging
 import math
 from contextlib import nullcontext
 from enum import StrEnum
-from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
@@ -18,26 +17,27 @@ import typer
 
 from sampling_based_inference import demos
 from sampling_based_inference.animation import export_mh_frames, write_final_slide
-from sampling_based_inference.samplers.hamiltonian import run_hmc, run_hmc_with_trace
+from sampling_based_inference.samplers.hamiltonian import run_hmc_with_trace
 from sampling_based_inference.samplers.integrators import MINIMAL_NORM_SUBSTEPS
-from sampling_based_inference.samplers.langevin import (
-    run_adjusted_langevin,
-    run_unadjusted_langevin,
-)
-from sampling_based_inference.samplers.metropolis_hastings import run_mh
 from sampling_based_inference.samplers.microcanonical import (
-    DEFAULT_BOUNCE_INTERVAL,
-    DEFAULT_DECOHERENCE_LENGTH,
-    DEFAULT_STEP_SIZE,
     MicrocanonicalResult,
     MicrocanonicalTrace,
     MomentumRefresh,
-    run_mchmc,
-    run_mclmc,
 )
-from sampling_based_inference.samplers.nuts import run_nuts, run_nuts_with_trace
-from sampling_based_inference.targets.banana import banana_log_prob
-from sampling_based_inference.targets.gaussian_mixture import gaussian_mixture_log_prob
+from sampling_based_inference.sampling import (
+    DEFAULT_SEED,
+    MICROCANONICAL,
+    SAMPLER_RUNNERS,
+    SAMPLERS,
+    TARGETS,
+    Sampler,
+    SamplerSettings,
+    Target,
+    default_sampler_settings,
+    draws_for_budget,
+    target_definition,
+    unpack_chain,
+)
 from sampling_based_inference.transition_animation import (
     NUTS_DETAILED_STEPS,
     FrameLayout,
@@ -47,23 +47,6 @@ from sampling_based_inference.transition_animation import (
     export_nuts_frames,
 )
 from sampling_based_inference.visualization import evaluate_target_grid
-
-
-class Sampler(StrEnum):
-    MH = "mh"
-    ULA = "ula"
-    MALA = "mala"
-    HMC = "hmc"
-    NUTS = "nuts"
-    MCHMC = "mchmc"
-    MCLMC = "mclmc"
-    ALL = "all"
-
-
-class Target(StrEnum):
-    BANANA = "banana"
-    GAUSSIAN = "gaussian"
-    ALL = "all"
 
 
 class Output(StrEnum):
@@ -81,20 +64,18 @@ _SLIDE_TITLES = {
     Sampler.MCHMC: "Microcanonical Hamiltonian Monte Carlo",
     Sampler.MCLMC: "Microcanonical Langevin Monte Carlo",
 }
-_MICROCANONICAL = (Sampler.MCHMC, Sampler.MCLMC)
-_COVERAGE_SEED = 42
 _TRACE_FORMAT_VERSION = 1
 
 
-def _microcanonical_runners(
+def _microcanonical_overrides(
     sampler: Sampler,
     only: Output,
     step_size: float | None,
     bounce_interval: int | None,
     decoherence_length: float | None,
     save_trace: bool,
-):
-    selected = _MICROCANONICAL if sampler == Sampler.ALL else (sampler,)
+) -> dict[Sampler, SamplerSettings]:
+    selected = MICROCANONICAL if sampler == Sampler.ALL else (sampler,)
     mchmc_selected = Sampler.MCHMC in selected
     mclmc_selected = Sampler.MCLMC in selected
     any_microcanonical = mchmc_selected or mclmc_selected
@@ -120,33 +101,17 @@ def _microcanonical_runners(
             "Use a positive integer.", param_hint="--bounce-interval"
         )
 
-    runners = {}
-    step_size = DEFAULT_STEP_SIZE if step_size is None else step_size
-    if mchmc_selected:
-        runners[Sampler.MCHMC] = (
-            run_mchmc,
-            {
-                "step_size": step_size,
-                "bounce_interval": (
-                    DEFAULT_BOUNCE_INTERVAL
-                    if bounce_interval is None
-                    else bounce_interval
-                ),
-            },
-        )
-    if mclmc_selected:
-        runners[Sampler.MCLMC] = (
-            run_mclmc,
-            {
-                "step_size": step_size,
-                "decoherence_length": (
-                    DEFAULT_DECOHERENCE_LENGTH
-                    if decoherence_length is None
-                    else decoherence_length
-                ),
-            },
-        )
-    return runners
+    overrides: dict[Sampler, SamplerSettings] = {
+        method: {} for method in MICROCANONICAL
+    }
+    if step_size is not None:
+        for settings in overrides.values():
+            settings["step_size"] = step_size
+    if bounce_interval is not None:
+        overrides[Sampler.MCHMC]["bounce_interval"] = bounce_interval
+    if decoherence_length is not None:
+        overrides[Sampler.MCLMC]["decoherence_length"] = decoherence_length
+    return overrides
 
 
 def _write_microcanonical_trace(
@@ -164,7 +129,7 @@ def _write_microcanonical_trace(
         format_version=_TRACE_FORMAT_VERSION,
         sampler=str(sampler),
         target=str(target),
-        seed=_COVERAGE_SEED,
+        seed=DEFAULT_SEED,
         summary_sha256=hashlib.sha256(summary.read_bytes()).hexdigest(),
         positions=result.positions,
         total_gradient_evaluations=result.gradient_evaluations,
@@ -238,6 +203,7 @@ def run_plots(
     *,
     only: Output = Output.ALL,
     draws: int | None = None,
+    budget: int | None = None,
     frame_marginals: bool = True,
     microcanonical_step_size: float | None = None,
     bounce_interval: int | None = None,
@@ -245,9 +211,16 @@ def run_plots(
     save_trace: bool = False,
     replay_trace: Path | None = None,
 ) -> None:
+    methods = SAMPLERS if sampler == Sampler.ALL else (sampler,)
+    targets = TARGETS if target == Target.ALL else (target,)
+    if budget is not None and draws is not None:
+        raise typer.BadParameter(
+            "Use either --budget or --draws.", param_hint="--budget"
+        )
+
     replayed, replayed_summary_digest = None, None
     if replay_trace is not None:
-        if sampler not in _MICROCANONICAL or target == Target.ALL:
+        if sampler not in MICROCANONICAL or target == Target.ALL:
             raise typer.BadParameter(
                 "Select one microcanonical sampler and one target.",
                 param_hint="--replay-trace",
@@ -256,6 +229,7 @@ def run_plots(
             option is not None
             for option in (
                 draws,
+                budget,
                 microcanonical_step_size,
                 bounce_interval,
                 decoherence_length,
@@ -267,7 +241,7 @@ def run_plots(
         replayed, replayed_summary_digest = _read_microcanonical_trace(
             replay_trace, sampler, target
         )
-    microcanonical = _microcanonical_runners(
+    overrides = _microcanonical_overrides(
         sampler,
         only,
         microcanonical_step_size,
@@ -275,74 +249,62 @@ def run_plots(
         decoherence_length,
         save_trace,
     )
+    settings_by_pair = {
+        (method, current): default_sampler_settings(method, current)
+        | overrides.get(method, {})
+        for current in targets
+        for method in methods
+    }
+    try:
+        draw_counts = (
+            {
+                (method, current): draws_for_budget(method, settings, budget)
+                for (method, current), settings in settings_by_pair.items()
+            }
+            if budget is not None
+            else {}
+        )
+    except ValueError as error:
+        raise typer.BadParameter(str(error), param_hint="--budget") from error
+
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    targets = (Target.BANANA, Target.GAUSSIAN) if target == Target.ALL else (target,)
+    path_demos = {
+        Sampler.MH: demos.run_mh_demo,
+        Sampler.ULA: demos.run_ula_demo,
+        Sampler.MALA: demos.run_mala_demo,
+        Sampler.HMC: demos.run_hmc_demo,
+        Sampler.NUTS: demos.run_nuts_demo,
+    }
     for current in targets:
         banana = current == Target.BANANA
+        log_prob, summary_start, (coverage_xlim, coverage_ylim) = target_definition(
+            current
+        )
         if banana:
-            log_prob = banana_log_prob
             start = jnp.array([0.0, 1.2])
             limits = (-6.0, 6.0)
-            summary_start = jnp.array([-2.0, -0.5])
             # Integrate across the curved tails, beyond the visible plot.
             x, y = np.linspace(-12, 12, 601), np.linspace(-36, 8, 1101)
         else:
-            log_prob = partial(
-                gaussian_mixture_log_prob,
-                means=jnp.array([[0.0, 0.0]]),
-                covariance=jnp.array([[[1.0, 0.9], [0.9, 1.0]]]),
-            )
-            start = jnp.array([-2.0, -2.0])
-            limits = (-4.25, 4.25)
-            summary_start = start
+            start = summary_start
+            limits = coverage_xlim
             x = y = np.linspace(-8, 8, 401)
 
-        coverage_xlim, coverage_ylim = (
-            ((-5.5, 5.5), (-4.5, 3.0)) if banana else (limits, limits)
-        )
         grid = evaluate_target_grid(log_prob, x, y)
         summary_log_prob = jax.jit(log_prob)
-        runners = {
-            Sampler.MH: (
-                demos.run_mh_demo,
-                run_mh,
-                {"step_size": 1.0 if banana else 0.5},
-            ),
-            Sampler.ULA: (
-                demos.run_ula_demo,
-                run_unadjusted_langevin,
-                {"step_size": 0.1},
-            ),
-            Sampler.MALA: (
-                demos.run_mala_demo,
-                run_adjusted_langevin,
-                {"step_size": 0.1},
-            ),
-            Sampler.HMC: (
-                demos.run_hmc_demo,
-                run_hmc,
-                {"step_size": 0.1, "num_integration_steps": 8},
-            ),
-            Sampler.NUTS: (
-                demos.run_nuts_demo,
-                run_nuts,
-                {"step_size": 0.1, "max_tree_depth": 6},
-            ),
-        }
-        methods = (*runners, *microcanonical) if sampler == Sampler.ALL else (sampler,)
         suffix = "_banana" if banana else ""
         for method in methods:
-            is_microcanonical = method in microcanonical
+            is_microcanonical = method in MICROCANONICAL
             animate = only != Output.STATIC
             path = output_dir / f"{method}{suffix}_path.pdf"
+            settings = settings_by_pair[method, current]
+            sample = SAMPLER_RUNNERS[method]
             recording = {}
             if is_microcanonical:
-                sample, settings = microcanonical[method]
                 recording = {"record_trajectories": animate or save_trace}
             else:
-                run_path_demo, sample, settings = runners[method]
                 if only != Output.FRAMES:
-                    run_path_demo(
+                    path_demos[method](
                         log_prob,
                         start,
                         num_steps=100,
@@ -354,21 +316,33 @@ def run_plots(
                     )
                 if animate and method == Sampler.HMC:
                     sample = run_hmc_with_trace
-                elif animate and method == Sampler.NUTS:
-                    sample = run_nuts_with_trace
-                    recording = {"trace_steps": NUTS_DETAILED_STEPS}
+                elif method == Sampler.NUTS:
+                    recording = {
+                        "budget": budget,
+                        "trace_steps": NUTS_DETAILED_STEPS if animate else 0,
+                    }
+            num_steps = draw_counts.get(
+                (method, current), 1000 if draws is None else draws
+            )
             chain = replayed
             if chain is None:
                 chain = sample(
                     initial_theta=summary_start,
                     log_prob=summary_log_prob,
-                    num_steps=1000 if draws is None else draws,
-                    rng_key=jax.random.key(_COVERAGE_SEED),
+                    num_steps=num_steps,
+                    rng_key=jax.random.key(DEFAULT_SEED),
                     **settings,
                     **recording,
                 )
-            # ULA returns positions directly. Other samplers return them first.
-            positions = chain if method == Sampler.ULA else chain[0]
+            chain, positions, budget_used = unpack_chain(method, settings, chain)
+            logging.getLogger(__name__).info(
+                "%s on %s, retained draws %d, nominal budget used %d%s",
+                method,
+                current,
+                len(positions) - 1,
+                budget_used,
+                f", requested budget {budget}" if budget is not None else "",
+            )
             label = "Random-walk MH" if banana and method == Sampler.MH else method.name
             target_label = "the banana target" if banana else "a correlated Gaussian"
             title = f"{label} on {target_label}"
@@ -499,6 +473,10 @@ def generate(
         int | None,
         typer.Option(min=1, help="Transitions to sample (default 1000)."),
     ] = None,
+    budget: Annotated[
+        int | None,
+        typer.Option(min=1, help="Nominal evaluation budget per sampler and target."),
+    ] = None,
     frame_marginals: Annotated[
         bool,
         typer.Option(
@@ -534,6 +512,7 @@ def generate(
         Path("outputs"),
         only=only,
         draws=draws,
+        budget=budget,
         frame_marginals=frame_marginals,
         microcanonical_step_size=microcanonical_step_size,
         bounce_interval=bounce_interval,

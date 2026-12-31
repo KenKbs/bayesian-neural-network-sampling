@@ -1,0 +1,6 @@
+# @package _global_
+grid_sampler: mala
+hydra:
+  sweeper:
+    params:
+      sampler.parameters.step_size: "null"

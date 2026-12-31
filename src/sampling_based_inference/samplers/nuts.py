@@ -11,6 +11,7 @@ from .integrators import IntegratorState, leapfrog_step
 
 StopReason = Literal["u_turn", "energy", "max_depth"]
 TurnEndpoints = tuple[IntegratorState, IntegratorState]
+DEFAULT_MAX_DELTA_ENERGY = 1000.0
 
 
 class NUTSExpansion(NamedTuple):
@@ -80,7 +81,7 @@ def build_tree(
     depth: int,
     log_slice: jax.Array,
     *,
-    max_delta_energy: float = 1000.0,
+    max_delta_energy: float = DEFAULT_MAX_DELTA_ENERGY,
     trajectory: deque[jax.Array] | None = None,
     record_turn: bool = False,
 ) -> Subtree:
@@ -224,7 +225,7 @@ def nuts_step(
     max_tree_depth: int,
     rng_key: jax.Array,
     *,
-    max_delta_energy: float = 1000.0,
+    max_delta_energy: float = DEFAULT_MAX_DELTA_ENERGY,
     trajectory: deque[jax.Array] | None = None,
     expansions: list[NUTSExpansion] | None = None,
 ) -> jax.Array:
@@ -364,7 +365,7 @@ def run_nuts(
     max_tree_depth: int,
     rng_key: jax.Array,
     *,
-    max_delta_energy: float = 1000.0,
+    max_delta_energy: float = DEFAULT_MAX_DELTA_ENERGY,
     record_trajectories: bool = False,
 ) -> tuple[jax.Array, list[jax.Array] | None]:
     """Run a NUTS chain and optionally record its leapfrog trajectories.
@@ -372,7 +373,7 @@ def run_nuts(
     The chain includes the starting position. Recorded trajectories are returned
     as a list because different transitions can take different numbers of steps.
     """
-    result, trajectories = _run_nuts(
+    result, trajectories, _ = _run_nuts(
         initial_theta,
         log_prob,
         step_size,
@@ -394,11 +395,10 @@ def run_nuts_with_trace(
     rng_key: jax.Array,
     *,
     trace_steps: int,
-    max_delta_energy: float = 1000.0,
+    max_delta_energy: float = DEFAULT_MAX_DELTA_ENERGY,
 ) -> NUTSTraceResult:
     """Record momentum and doublings for the first trace_steps transitions."""
-    assert trace_steps >= 0, f"trace_steps must be non-negative, got {trace_steps}"
-    result, _ = _run_nuts(
+    result, _, _ = _run_nuts(
         initial_theta,
         log_prob,
         step_size,
@@ -409,6 +409,47 @@ def run_nuts_with_trace(
         trace_steps=trace_steps,
     )
     return result
+
+
+def run_nuts_with_cost(
+    initial_theta: jax.Array,
+    log_prob: Callable[[jax.Array], jax.Array],
+    step_size: float,
+    max_tree_depth: int,
+    rng_key: jax.Array,
+    *,
+    num_steps: int | None = None,
+    budget: int | None = None,
+    trace_steps: int = 0,
+    max_delta_energy: float = DEFAULT_MAX_DELTA_ENERGY,
+) -> tuple[NUTSTraceResult, int]:
+    """Return the chain, optional detailed trace, and total leapfrog steps.
+
+    With a budget, retain the transition that reaches or exceeds it.
+    """
+    if budget is not None:
+        if num_steps is not None:
+            raise ValueError("Specify either num_steps or budget.")
+        if budget < 1 or max_tree_depth < 1:
+            raise ValueError("Budget mode requires a positive budget and tree depth.")
+        # A positive tree depth guarantees at least one leapfrog step per transition.
+        num_steps = budget
+    elif num_steps is None:
+        raise ValueError("Specify either num_steps or budget.")
+
+    result, _, budget_used = _run_nuts(
+        initial_theta,
+        log_prob,
+        step_size,
+        num_steps,
+        max_tree_depth,
+        rng_key,
+        max_delta_energy=max_delta_energy,
+        trace_steps=trace_steps,
+        measure_cost=True,
+        budget=budget,
+    )
+    return result, budget_used
 
 
 def _run_nuts(
@@ -422,17 +463,21 @@ def _run_nuts(
     max_delta_energy: float,
     record_trajectories: bool = False,
     trace_steps: int = 0,
-) -> tuple[NUTSTraceResult, list[jax.Array] | None]:
+    measure_cost: bool = False,
+    budget: int | None = None,
+) -> tuple[NUTSTraceResult, list[jax.Array] | None, int]:
     assert num_steps >= 0, f"num_steps must be non-negative, got {num_steps}"
+    assert trace_steps >= 0, f"trace_steps must be non-negative, got {trace_steps}"
 
     theta = initial_theta
     positions = [theta]
     trajectories = []
     recorded_expansions = []
     initial_momenta = []
+    budget_used = 0
     for i in range(num_steps):
         rng_key, step_key = jax.random.split(rng_key)
-        trajectory = deque() if record_trajectories else None
+        trajectory = deque() if record_trajectories or measure_cost else None
         expansions = [] if i < trace_steps else None
         theta, momentum = _nuts_step(
             theta,
@@ -446,10 +491,15 @@ def _run_nuts(
         )
         positions.append(theta)
         if trajectory is not None:
-            trajectories.append(jnp.stack(tuple(trajectory)))
+            if record_trajectories:
+                trajectories.append(jnp.stack(tuple(trajectory)))
+            if measure_cost:
+                budget_used += len(trajectory) - 1
         if expansions is not None:
             recorded_expansions.append(expansions)
             initial_momenta.append(momentum)
+        if budget is not None and budget_used >= budget:
+            break
 
     result = NUTSTraceResult(
         jnp.stack(positions),
@@ -458,4 +508,4 @@ def _run_nuts(
         if initial_momenta
         else jnp.empty_like(initial_theta, shape=(0, *initial_theta.shape)),
     )
-    return result, trajectories or None
+    return result, trajectories or None, budget_used

@@ -7,6 +7,7 @@ Select a sampler with the first argument. The target defaults to the banana.
 | --- | --- |
 | `uv run sampler-plots mh` | MH on the banana |
 | `uv run sampler-plots hmc --target gaussian` | HMC on the correlated Gaussian |
+| `uv run sampler-plots all --budget 5000` | All seven samplers on the banana, each with a budget of 5,000 |
 | `uv run sampler-plots mclmc --target gaussian --save-trace` | MCLMC on the correlated Gaussian with a replay trace |
 | `uv run sampler-plots mh --target all` | MH on both targets |
 | `uv run sampler-plots all` | All seven samplers on the banana |
@@ -14,10 +15,17 @@ Select a sampler with the first argument. The target defaults to the banana.
 
 Each sampler–target pair produces a path PDF, a frame sequence, and a coverage
 figure in `outputs/<sampler>_<target>_summary_marginals.pdf`.
-The coverage figure shows
+By default, the coverage figure shows
 1,000 post-transition chain states. Blue curves are the target marginals and
 orange histograms count visits, including repeated positions after rejection.
 HMC and NUTS use one selected chain state per transition for these histograms.
+
+Use `--draws` to set the number of transitions or `--budget` to set a nominal
+evaluation budget per sampler and target. MH, ULA, and MALA cost one unit per
+draw, MCHMC and MCLMC cost two, and HMC and NUTS cost one per leapfrog step.
+Fixed-cost samplers round down to whole draws. NUTS retains the full transition
+that reaches or exceeds the budget. The CLI logs the retained draws and nominal
+cost for each run.
 
 For comparison, all coverage runs use seed 42, with the same starting point and
 axes for a given target. The banana runs start at (−2, −0.5) and display
@@ -27,6 +35,73 @@ histogram normalization. The banana MH command also writes its joint-only pilot 
 the same chain.
 
 The original `uv run main.py` entry point runs all samplers on both targets.
+
+## Evaluate samplers
+
+```bash
+uv run sampler-evaluate --sampler all --target banana --budget 5000 --runs 100
+```
+
+Each chain gets the requested nominal budget and a reproducible seed. Evaluation
+uses the same targets, starting positions, and sampler defaults as coverage plots.
+It scores the overlap of target and empirical probability mass across a 15 × 15
+grid covering the plotted region, plus one bin for all draws outside that region.
+The score is 100 times the sum of the smaller probability in each bin. It uses
+every post-transition state, including repeated positions after rejection.
+
+Use `--target all` for both targets, `--grid-size` to set the bins per axis, and
+`--seed` to set the base seed (default 42). Sampler-specific flags can be combined
+in one run. For example, `--mh-step-size 0.7 --hmc-leapfrog-steps 5` changes the
+MH proposal scale and HMC trajectory length. Each sampler has a `--<sampler>-step-size`
+flag. NUTS also accepts `--nuts-max-tree-depth` and `--nuts-max-delta-energy`,
+MCHMC accepts `--mchmc-bounce-interval`, and MCLMC accepts
+`--mclmc-decoherence-length`. HMC's nominal cost per draw follows its configured
+leapfrog count.
+
+The command prints the mean and population standard deviation of run scores for
+each sampler and target. The CSV records each run's seed, resolved parameters,
+retained draws, nominal cost, and score. It defaults to
+`outputs/evaluation_runs.csv`. Use `--output` to choose a new file for each experiment.
+
+## Tune sampler parameters
+
+Use `sampler-tune` for an exhaustive Hydra grid search. `sampler` selects the
+defaults and `grid` lists the parameters available for that sampler. Each
+template starts at the shared defaults. This example sweeps two HMC step sizes
+as a smoke test.
+
+```bash
+uv run sampler-tune -m sampler=hmc grid=hmc target=banana budget=32 runs=2 \
+  sampler.parameters.step_size=0.1,0.2 execution.workers=2 \
+  hydra.sweep.dir=outputs/tuning/hmc-smoke
+uv run sampler-tune-aggregate outputs/tuning/hmc-smoke
+```
+
+A Joblib worker runs all chains for its configuration sequentially. Every
+configuration for a sampler and target uses the same seeds. Set `seed` and
+`grid_size` to override the defaults of 42 and 15. Use `execution.workers` to
+set the number of concurrent jobs (default one). BLAS and OpenMP default to
+one thread when their environment settings are unset.
+
+Use a fresh sweep directory for each experiment. Hydra saves its configuration
+snapshots and logs there, alongside a `chains.csv` and `summary.json` for each
+job. Aggregation writes `tuning_summary.csv` with job statuses and
+`best_parameters.json` with the highest-scoring complete configuration for each
+sampler and target, its resolved parameters, and its actual tuning seeds.
+
+For final evaluation, load a winner and let Hydra run one job per chain.
+Final evaluation inherits the winner's budget and grid size and uses fresh
+seeds by default. An explicit `seed` must also produce seeds disjoint from
+the recorded tuning seeds.
+
+```bash
+uv run sampler-tune -m workflow=final sampler=hmc target=banana runs=2 \
+  winner_file=outputs/tuning/hmc-smoke/best_parameters.json execution.workers=2 \
+  hydra.sweep.dir=outputs/tuning/hmc-final-smoke
+uv run sampler-tune-aggregate outputs/tuning/hmc-final-smoke
+```
+
+The final aggregation produces `final_chains.csv` and `final_summary.csv`.
 
 ## Microcanonical samplers
 
@@ -103,8 +178,7 @@ checkmark for acceptance and a red cross for rejection, with matching arrows
 or paths. The histograms update once per completed transition on fixed density
 scales. Orange arrowheads mark bars that extend beyond the panel.
 The remaining draws appear in up to 24 batches, ending on the coverage view.
-`--draws` sets the run length (default 1,000). `--no-frame-marginals` applies to
-the frames alone.
+`--no-frame-marginals` applies to the frames alone.
 
 ### Build Beamer PDFs
 

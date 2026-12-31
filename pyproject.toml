@@ -8,6 +8,8 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "hydra-core>=1.3.2,<1.4",
+    "hydra-joblib-launcher>=1.2,<1.3",
     "jax>=0.12.1",
     "matplotlib>=3.11.2",
     "numpy>=2.0",
@@ -16,6 +18,9 @@ dependencies = [
 
 [project.scripts]
 sampler-plots = "sampling_based_inference.cli:app"
+sampler-evaluate = "sampling_based_inference.evaluation_cli:app"
+sampler-tune = "sampling_based_inference.tuning:main"
+sampler-tune-aggregate = "sampling_based_inference.tuning_results:main"
 
 [project.optional-dependencies]
 cuda13 = [

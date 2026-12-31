@@ -1,0 +1,7 @@
+# @package _global_
+grid_sampler: mchmc
+hydra:
+  sweeper:
+    params:
+      sampler.parameters.step_size: "null"
+      sampler.parameters.bounce_interval: "null"

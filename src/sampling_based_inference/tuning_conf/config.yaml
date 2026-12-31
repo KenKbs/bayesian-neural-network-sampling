@@ -1,0 +1,29 @@
+defaults:
+  - sampler: mh
+  - _self_
+  - grid: null
+  - workflow: tune
+  - override hydra/launcher: joblib
+
+target: banana
+budget: null
+runs: ???
+seed: null
+grid_size: null
+grid_sampler: null
+winner_file: null
+chain_index: null
+execution:
+  workers: 1
+
+hydra:
+  job:
+    name: sampler-tune
+    chdir: false
+  launcher:
+    n_jobs: ${execution.workers}
+  run:
+    dir: outputs/tuning/${now:%Y-%m-%d_%H-%M-%S_%f}
+  sweep:
+    dir: outputs/tuning/${now:%Y-%m-%d_%H-%M-%S_%f}
+    subdir: jobs/${hydra.job.num}
