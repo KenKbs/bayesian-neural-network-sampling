@@ -152,6 +152,31 @@ def _resolve_experiment(config: dict) -> tuple[EvaluationCase, dict]:
     }
 
 
+def _apply_search_trial(config: dict, summary: dict) -> None:
+    plan_path = config["search_plan"]
+    index = config["candidate_index"]
+    if plan_path is None and index is None:
+        return
+    if plan_path is None or type(index) is not int or config["phase"] != "tune":
+        raise ValueError("A random-search job requires a plan and a candidate index.")
+
+    from sampling_based_inference.search_space import read_plan, trial_metadata
+
+    plan = read_plan(Path(to_absolute_path(plan_path)))
+    if not 0 <= index < len(plan["candidates"]):
+        raise ValueError(f"Candidate index {index} is outside the search plan.")
+    candidate = plan["candidates"][index]
+    summary.update(trial_metadata(candidate, index))
+    config.update(
+        sampler={"name": candidate["sampler"], "parameters": candidate["parameters"]},
+        target=candidate["target"],
+        budget=plan["budget"],
+        runs=plan["runs"],
+        seed=plan["chain_seed"],
+        grid_size=plan["grid_size"],
+    )
+
+
 @hydra.main(version_base="1.3", config_path="tuning_conf", config_name="config")
 def _run(config: DictConfig) -> None:
     from sampling_based_inference.evaluation import EvaluationRun, evaluate_runs
@@ -171,9 +196,11 @@ def _run(config: DictConfig) -> None:
         writer = csv.DictWriter(file, fieldnames=EvaluationRun._fields)
         writer.writeheader()
         try:
-            case, metadata = _resolve_experiment(
-                OmegaConf.to_container(config, resolve=True, throw_on_missing=True)
+            settings = OmegaConf.to_container(
+                config, resolve=True, throw_on_missing=True
             )
+            _apply_search_trial(settings, summary)
+            case, metadata = _resolve_experiment(settings)
             summary.update(metadata)
             protocol = metadata["seed_protocol"]
             for run in evaluate_runs(

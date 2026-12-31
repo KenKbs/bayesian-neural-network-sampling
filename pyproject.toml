@@ -21,6 +21,7 @@ sampler-plots = "sampling_based_inference.cli:app"
 sampler-evaluate = "sampling_based_inference.evaluation_cli:app"
 sampler-tune = "sampling_based_inference.tuning:main"
 sampler-tune-aggregate = "sampling_based_inference.tuning_results:main"
+sampler-search = "sampling_based_inference.search_cli:app"
 
 [project.optional-dependencies]
 cuda13 = [

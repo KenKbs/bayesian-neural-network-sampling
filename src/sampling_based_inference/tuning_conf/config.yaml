@@ -13,6 +13,8 @@ grid_size: null
 grid_sampler: null
 winner_file: null
 chain_index: null
+search_plan: null
+candidate_index: null
 execution:
   workers: 1
 

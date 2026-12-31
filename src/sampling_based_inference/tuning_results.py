@@ -60,22 +60,37 @@ def _job_summaries(root: Path) -> list[dict]:
                 "target": config.target,
                 "error": "Job has no summary.",
             }
+            if config.get("candidate_index") is not None:
+                from sampling_based_inference.search_space import (
+                    PLAN_FILENAME,
+                    read_plan,
+                    trial_metadata,
+                )
+
+                index = config.candidate_index
+                candidate = read_plan(root / PLAN_FILENAME)["candidates"][index]
+                summary.update(trial_metadata(candidate, index))
         summary["job_dir"] = job_dir.relative_to(root).as_posix()
         summaries.append(summary)
     return summaries
 
 
-def _summary_row(summary: dict) -> dict:
-    row = {name: summary.get(name) for name in _SUMMARY_FIELDS}
-    for key in ("parameters", "seed_protocol", "chain_seeds"):
-        if row[key] is not None:
+def _summary_row(summary: dict, fields: tuple[str, ...] = _SUMMARY_FIELDS) -> dict:
+    row = {name: summary.get(name) for name in fields}
+    for key in ("parameters", "seed_protocol", "chain_seeds", "search_trial"):
+        if row.get(key) is not None:
             row[key] = json.dumps(row[key], sort_keys=True)
     return row
 
 
 def _aggregate_tuning(root: Path, summaries: list[dict]) -> tuple[Path, Path]:
     table_path = root / "tuning_summary.csv"
-    _write_csv(table_path, _SUMMARY_FIELDS, map(_summary_row, summaries))
+    fields = _SUMMARY_FIELDS
+    if any("search_trial" in summary for summary in summaries):
+        fields = (*fields, "search_trial")
+    _write_csv(
+        table_path, fields, (_summary_row(summary, fields) for summary in summaries)
+    )
 
     groups = defaultdict(list)
     for summary in summaries:
@@ -115,6 +130,8 @@ def _aggregate_tuning(root: Path, summaries: list[dict]) -> tuple[Path, Path]:
                 "job_dir",
             )
         } | {"tuning_seeds": best["chain_seeds"]}
+        if "search_trial" in best:
+            winners[sampler][target]["search_trial"] = best["search_trial"]
 
     winners_path = root / "best_parameters.json"
     write_json(winners_path, winners)

@@ -103,6 +103,40 @@ uv run sampler-tune-aggregate outputs/tuning/hmc-final-smoke
 
 The final aggregation produces `final_chains.csv` and `final_summary.csv`.
 
+## Run a reproducible random search
+
+Prepare the plan first, then run it on the machine that will do the sampling.
+The defaults generate 1,000 configurations per sampler on banana, including the
+existing default configuration. Each gets five independent chains with a nominal
+budget of 5,000 per chain.
+
+```bash
+uv run sampler-search prepare outputs/tuning/banana-plan.json
+JAX_PLATFORMS=cpu uv run sampler-search run outputs/tuning/banana-plan.json \
+  --workers 27 --output-dir outputs/tuning/banana-random
+```
+
+Use `--target gaussian` or `--target all` to choose another target or both.
+`--search-seed` controls parameter draws and `--seed` controls the shared chain
+seeds. `--configurations`, `--runs`, `--budget`, and `--grid-size` override the
+experiment size. The saved plan records the search bounds and every sampled and
+derived parameter value. Random proposals use log-uniform draws. A MCHMC
+proposal is redrawn if its first bounce cannot affect any retained sample.
+
+For a 27-worker smoke test, use a small HMC plan and a fresh output directory.
+
+```bash
+uv run sampler-search prepare outputs/tuning/hmc-smoke-plan.json \
+  --sampler hmc --configurations 54 --runs 2 --budget 1000
+JAX_PLATFORMS=cpu uv run sampler-search run outputs/tuning/hmc-smoke-plan.json \
+  --workers 27 --output-dir outputs/tuning/hmc-random-smoke
+```
+
+The runner prints the number of completed and failed configurations while
+Hydra works. It saves a plan snapshot, `search.log`, the Hydra job directories,
+`tuning_summary.csv`, and `best_parameters.json` in the output directory.
+Use the winner file with the same held-out final evaluation command above.
+
 ## Microcanonical samplers
 
 MCHMC and MCLMC use one Minimal Norm step per draw. MCHMC fully resamples the
